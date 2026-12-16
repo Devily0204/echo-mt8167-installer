@@ -9,6 +9,7 @@
 #undef ioctl
 #undef write
 #include <stdarg.h>
+#include <sys/wait.h>
 
 static int programmed_page[8];
 extern ssize_t write(int fd, const void *buffer, size_t length);
@@ -82,6 +83,54 @@ int main(int argc, char **argv) {
         before[0x365] = record[0x365]; before[0x366] = record[0x366];
         if (memcmp(record, before, 262144)) return 7;
     }
+    /* Verify bcb-read-page / bcb-write-page restore slot_a/slot_b at 0x365/0x366 after bcb-success. */
+    for (int i = 0; i < 8; ++i) programmed_page[i] = -1;
+    memset(image, 255, 2097152);
+    memset(image, 0x5a, 262144);
+    memcpy(image + 0x360, "\0ABB\1", 5);
+    image[0x365] = 0x7f; image[0x366] = 0x7e;
+    memcpy(before, image, 262144);
+    FILE *src = fopen(argv[1], "wb");
+    if (!src || fwrite(image, 1, 2097152, src) != 2097152 || fclose(src)) return 10;
+    char page_path[512];
+    snprintf(page_path, sizeof(page_path), "%s.bcbpage", argv[1]);
+    cmd_bcb("bcb-read-page", argv[1], page_path);
+    cmd_bcb("bcb-success", argv[1], "a");
+    cmd_bcb("bcb-success", argv[1], "b");
+    cmd_bcb("bcb-write-page", argv[1], page_path);
+    unlink(page_path);
+    int fd2 = open(argv[1], O_RDONLY), valid2[8], spare2;
+    struct mtd_info_user info2;
+    get_info(fd2, argv[1], &info2);
+    rr_load(fd2, &info2, record, valid2, &spare2);
+    close(fd2);
+    if (record[0x365] != 0x7f || record[0x366] != 0x7e || memcmp(record, before, 262144)) return 11;
+    /* Negative test: corrupted BCB page (bad signature) must be rejected and leave NAND intact. */
+    char bad_page_path[512];
+    snprintf(bad_page_path, sizeof(bad_page_path), "%s.badpage", argv[1]);
+    unsigned char bad_page[4096];
+    memcpy(bad_page, before, sizeof(bad_page));
+    bad_page[0x361] = 'X';
+    FILE *badf = fopen(bad_page_path, "wb");
+    if (!badf || fwrite(bad_page, 1, sizeof(bad_page), badf) != sizeof(bad_page) || fclose(badf)) return 12;
+    pid_t child = fork();
+    if (child < 0) return 13;
+    if (child == 0) {
+        cmd_bcb("bcb-write-page", argv[1], bad_page_path);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) == 0) {
+        unlink(bad_page_path);
+        return 14;
+    }
+    unlink(bad_page_path);
+    int fd3 = open(argv[1], O_RDONLY), valid3[8], spare3;
+    struct mtd_info_user info3;
+    get_info(fd3, argv[1], &info3);
+    rr_load(fd3, &info3, record, valid3, &spare3);
+    close(fd3);
+    if (memcmp(record, before, 262144)) return 15;
     free(image); free(before); free(record);
     puts("Slot selection restored; both counters/success flags and other record data retained");
     return 0;

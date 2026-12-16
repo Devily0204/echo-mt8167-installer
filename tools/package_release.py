@@ -39,6 +39,7 @@ HOST_TOOLS = (
     "install_slot.py",
     "install_transaction.py",
     "backup_device.py",
+    "device_report.py",
     "finish_install.py",
     "install_echo.py",
 )
@@ -48,15 +49,30 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def package_release(initramfs: Path, output_dir: Path, name: str = "echo-mt8167-installer") -> Path:
+def package_release(
+    initramfs: Path,
+    output_dir: Path,
+    name: str = "echo-mt8167-installer",
+    manifest_path: Path | None = None,
+) -> Path:
     initramfs = initramfs.resolve()
     raw_gz = initramfs.read_bytes()
+    initramfs_sha = _sha256(raw_gz)
     raw_cpio = gzip.decompress(raw_gz)
     entries = {entry_name: raw_cpio[off:off + sz] for entry_name, off, sz in fb.cpio_entries(raw_cpio)}
 
-    for required in ("sbin/crumpet-bootchain", "sbin/crumpet-rollback-mtd", "sbin/crumpet-rollback-ubi"):
+    for required in ("sbin/busybox", "sbin/crumpet-bootchain", "sbin/crumpet-rollback-mtd", "sbin/crumpet-rollback-ubi"):
         if required not in entries or entries[required][:4] != b"\x7fELF":
             raise ValueError(f"Initramfs is missing valid ELF binary: {required}")
+
+    if manifest_path is not None:
+        build_manifest = json.loads(manifest_path.resolve().read_text(encoding="utf-8"))
+        if build_manifest.get("sha256") != initramfs_sha:
+            raise ValueError("initramfs SHA-256 does not match initramfs-manifest.json")
+        bin_hashes = build_manifest.get("binaries") or {}
+        for short_name in ("busybox", "crumpet-bootchain", "crumpet-rollback-mtd", "crumpet-rollback-ubi"):
+            if bin_hashes.get(short_name) != _sha256(entries[f"sbin/{short_name}"]):
+                raise ValueError(f"Initramfs binary {short_name} does not match initramfs-manifest.json")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pkg-echo-mt8167-", dir=output_dir) as tmp:
@@ -78,6 +94,18 @@ def package_release(initramfs: Path, output_dir: Path, name: str = "echo-mt8167-
 
         for subdir in ("bootchain", "root-adb"):
             shutil.copytree(REPO / "assets" / subdir, pkg / "assets" / subdir)
+
+        busybox_blob = entries["sbin/busybox"]
+        busybox_dest = pkg / "assets" / "root-adb" / "busybox"
+        busybox_dest.write_bytes(busybox_blob)
+        try:
+            busybox_dest.chmod(0o755)
+        except OSError:
+            pass
+        manifest_path = pkg / "assets" / "root-adb" / "manifest.json"
+        root_adb_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        root_adb_manifest["busybox_sha256"] = _sha256(busybox_blob)
+        manifest_path.write_text(json.dumps(root_adb_manifest, indent=2) + "\n", encoding="utf-8")
 
         shutil.copy2(initramfs, pkg / "assets" / "recovery" / "crumpet-initramfs.cpio.gz")
 
@@ -104,6 +132,14 @@ def package_release(initramfs: Path, output_dir: Path, name: str = "echo-mt8167-
             src_doc = REPO / doc
             if src_doc.is_file():
                 shutil.copy2(src_doc, pkg / doc)
+        docs_dir = REPO / "docs"
+        if docs_dir.is_dir():
+            shutil.copytree(docs_dir, pkg / "docs")
+        licenses_dir = REPO / "licenses"
+        for req_lic in ("GPL-2.0.txt", "Apache-2.0.txt", "LGPL-2.1.txt", "adbd-NOTICE.txt"):
+            if not (licenses_dir / req_lic).is_file():
+                raise FileNotFoundError(f"Missing required license file: {licenses_dir / req_lic}")
+        shutil.copytree(licenses_dir, pkg / "licenses")
 
         archive_base = output_dir / f"{name}.new"
         archive_path = Path(shutil.make_archive(str(archive_base), "zip", str(pkg)))
@@ -117,10 +153,11 @@ def package_release(initramfs: Path, output_dir: Path, name: str = "echo-mt8167-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--initramfs", required=True, type=Path, help="Built crumpet-initramfs.cpio.gz")
+    parser.add_argument("--manifest", type=Path, help="Optional initramfs-manifest.json for provenance verification")
     parser.add_argument("--output", required=True, type=Path, help="Output directory for ZIP + SHA256")
     parser.add_argument("--name", default="echo-mt8167-installer", help="Archive base name")
     args = parser.parse_args(argv)
-    zip_path = package_release(args.initramfs, args.output, name=args.name)
+    zip_path = package_release(args.initramfs, args.output, name=args.name, manifest_path=args.manifest)
     print(f"PACKAGED {zip_path.resolve()}")
     return 0
 

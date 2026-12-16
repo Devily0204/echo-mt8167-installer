@@ -34,6 +34,7 @@ class MiniRecoveryTests(unittest.TestCase):
             bin_dir.mkdir()
             for name in bi.REQUIRED_ARM_BINARIES:
                 (bin_dir / name).write_bytes(_fake_elf(name.encode()))
+            (bin_dir / "busybox").write_bytes(_fake_elf(b"busybox"))
             out1 = root / "rd1.cpio.gz"
             out2 = root / "rd2.cpio.gz"
             m1 = bi.build_initramfs(bin_dir, out1)
@@ -60,10 +61,13 @@ class MiniRecoveryTests(unittest.TestCase):
             bin_dir.mkdir()
             for name in bi.REQUIRED_ARM_BINARIES:
                 (bin_dir / name).write_bytes(_fake_elf(name.encode()))
+            (bin_dir / "busybox").write_bytes(_fake_elf(b"busybox"))
             initramfs = root / "crumpet-initramfs.cpio.gz"
-            bi.build_initramfs(bin_dir, initramfs)
+            manifest_path = root / "initramfs-manifest.json"
+            manifest_data = bi.build_initramfs(bin_dir, initramfs)
+            manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
             dist = root / "dist"
-            zip_path = pr.package_release(initramfs, dist)
+            zip_path = pr.package_release(initramfs, dist, manifest_path=manifest_path)
             self.assertTrue(zip_path.is_file())
             self.assertTrue(zip_path.with_suffix(".zip.sha256").is_file())
             with zipfile.ZipFile(zip_path, "r") as zf:
@@ -75,7 +79,21 @@ class MiniRecoveryTests(unittest.TestCase):
                 self.assertIn("install-echo.sh", names)
                 self.assertIn("tools/doebrite_bootchain.py", names)
                 self.assertIn("tools/doebrite_stage2.S", names)
+                self.assertIn("tools/device_report.py", names)
+                self.assertIn("assets/root-adb/busybox", names)
+                self.assertIn("docs/DotBoard.jpeg", names)
+                self.assertIn("NOTICE", names)
+                self.assertIn("licenses/GPL-2.0.txt", names)
+                self.assertIn("licenses/Apache-2.0.txt", names)
+                self.assertIn("licenses/LGPL-2.1.txt", names)
+                self.assertIn("licenses/adbd-NOTICE.txt", names)
                 self.assertNotIn("crumpet-recovery.bin", names)
+                self.assertEqual(zf.read("assets/root-adb/busybox"), _fake_elf(b"busybox"))
+                root_adb_manifest = json.loads(zf.read("assets/root-adb/manifest.json"))
+                self.assertEqual(
+                    root_adb_manifest["busybox_sha256"],
+                    hashlib.sha256(_fake_elf(b"busybox")).hexdigest(),
+                )
                 rec_tools = json.loads(zf.read("recovery-tools.json"))
                 self.assertEqual(
                     rec_tools["crumpet-bootchain_sha256"],

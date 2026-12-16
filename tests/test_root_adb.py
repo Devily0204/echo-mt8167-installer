@@ -124,17 +124,28 @@ class TestRootAdbBuilder(unittest.TestCase):
         self.fake_pub = ("QAAA" + "A" * 696 + " user@host\n").encode("ascii")
 
     def test_real_assets_integrity(self):
-        manifest, shim, busybox = root_adb.load_assets()
+        assets_dir = ROOT / "assets/root-adb"
+        manifest = json.loads((assets_dir / "manifest.json").read_text(encoding="utf-8"))
+        shim = (assets_dir / "slot-entry.bin").read_bytes()
         self.assertEqual(len(shim), 1266)
-        self.assertEqual(busybox[:4], b"\x7fELF")
+        self.assertEqual(root_adb.sha(shim), manifest["slot_entry_sha256"])
         self.assertGreaterEqual(len(manifest["adbd_patches"]), 1)
+        if (assets_dir / "busybox").is_file():
+            loaded_manifest, loaded_shim, busybox = root_adb.load_assets()
+            self.assertEqual(loaded_shim, shim)
+            self.assertEqual(busybox[:4], b"\x7fELF")
+            self.assertEqual(root_adb.sha(busybox), loaded_manifest["busybox_sha256"])
+        else:
+            self.assertIsNone(manifest.get("busybox_sha256"))
+            with self.assertRaises(FileNotFoundError):
+                root_adb.load_assets()
 
     def test_build_usb_wlan_and_idempotent_repatch(self):
         with tempfile.TemporaryDirectory() as td:
             assets = Path(td) / "assets"
             assets.mkdir()
             shim = (ROOT / "assets/root-adb/slot-entry.bin").read_bytes()
-            busybox = (ROOT / "assets/root-adb/busybox").read_bytes()
+            busybox = b"\x7fELF\x01\x01\x01\x00" + b"busybox".ljust(56, b"\0")
             (assets / "slot-entry.bin").write_bytes(shim)
             (assets / "busybox").write_bytes(busybox)
 
@@ -218,6 +229,123 @@ class TestRootAdbBuilder(unittest.TestCase):
     def test_best_effort_event_survives_disk_full_oserror(self):
         with tempfile.TemporaryDirectory() as td:
             root_adb._best_effort_event(Path(td), "write-failed", error="simulated")
+
+    def test_preflight_bootchain_rejection_triggers_zero_rollback_writes(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import doebrite_bootchain
+
+        for board in ("crumpet", "doebrite"):
+            with self.subTest(board=board), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                work = root / "work"
+                pub_path = root / "adbkey.pub"
+                pub_path.write_bytes(self.fake_pub)
+                fake_boot = _make_synthetic_boot(b"FAKE_ZIMAGE_AND_DTB" * 64)
+                fake_adbd = bytearray(2048)
+                fake_adbd[0x596:0x59A] = bytes.fromhex("19f02dfb")
+                patched_adbd = bytearray(fake_adbd)
+                patched_adbd[0x596:0x59A] = bytes.fromhex("012000bf")
+                fake_shim = (ROOT / "assets/root-adb/slot-entry.bin").read_bytes()
+                fake_bb = b"\x7fELF\x01\x01\x01\x00" + b"busybox".ljust(56, b"\0")
+                manifest = {
+                    "slot_entry_sha256": root_adb.sha(fake_shim),
+                    "busybox_sha256": root_adb.sha(fake_bb),
+                    "adbd_patches": [{
+                        "name": "test",
+                        "source_sha256": root_adb.sha(bytes(fake_adbd)),
+                        "offset": 0x596,
+                        "expected_hex": "19f02dfb",
+                        "replacement_hex": "012000bf",
+                        "patched_sha256": root_adb.sha(bytes(patched_adbd)),
+                    }],
+                }
+                sys_files = {
+                    "sbin/adbd": bytes(fake_adbd),
+                    "init.rc": b"import /init.aosp.rc\n",
+                    "sepolicy": _make_synthetic_sepolicy(),
+                    "init.usb.rc": b"on boot\n",
+                    "init.mt8167.usb.rc": b"on boot\n",
+                }
+                inventory = [
+                    {"index": 0, "name": "brhgptpl_0", "size": root_adb.BLOCK, "erase_size": root_adb.BLOCK},
+                    {"index": 2, "name": "lk_a", "size": 0x180000, "erase_size": root_adb.BLOCK},
+                    {"index": 6, "name": "idme_nand", "size": 0x200000, "erase_size": root_adb.BLOCK},
+                    {"index": 9, "name": "misc", "size": 0x200000, "erase_size": root_adb.BLOCK},
+                    {"index": 12, "name": "tee1", "size": 0x500000, "erase_size": root_adb.BLOCK},
+                    {"index": 13, "name": "boot_a", "size": root_adb.BOOT_MAX_SIZE, "erase_size": root_adb.BLOCK},
+                    {"index": 14, "name": "tee2", "size": 0x500000, "erase_size": root_adb.BLOCK},
+                    {"index": 15, "name": "boot_b", "size": root_adb.BOOT_MAX_SIZE, "erase_size": root_adb.BLOCK},
+                    {"index": 16, "name": "persist", "size": 0x800000, "erase_size": root_adb.BLOCK},
+                    {"index": 17, "name": "userdata", "size": 0x1C180000, "erase_size": root_adb.BLOCK},
+                ]
+                rollback_dir = root / "rollback"
+                rollback_dir.mkdir()
+                helper_bytes = b"\x7fELFhelper"
+                (rollback_dir / "crumpet-rollback-mtd").write_bytes(helper_bytes)
+                (rollback_dir / "tools.json").write_text(json.dumps({
+                    "crumpet-rollback-mtd": root_adb.sha(helper_bytes),
+                }))
+
+                fake_sess = MagicMock()
+                fake_sess.adb = ["adb", "-s", "test"]
+                fake_sess.board = board
+                fake_sess.identity.return_value = (inventory, "a" * 64)
+                fake_sess.shell.side_effect = lambda cmd, **_kw: "a" if cmd == "/sbin/crumpet-active-slot.sh" else ""
+                fake_sess.read_system_slot.side_effect = lambda sl, _m, fetch_bytes=False: {
+                    "supported": True,
+                    "fingerprint": "NS6575/8349N",
+                    "hashes": {"sbin/adbd": root_adb.sha(bytes(fake_adbd))},
+                    **({"files": sys_files} if fetch_bytes else {}),
+                }
+                fake_sess.exec_out.side_effect = lambda cmd, **_kw: (
+                    b"B" * root_adb.BLOCK if "mtd0" in cmd else
+                    b"T" * root_adb.BLOCK if "mtd12" in cmd else
+                    b"L" * 0x180000 if "mtd2" in cmd else
+                    b""
+                )
+
+                def fake_copy_part(_adb, _dev, size, dest):
+                    raw = fake_boot.ljust(size, b"\xff")
+                    dest.write_bytes(raw)
+                    return root_adb.sha(raw)
+
+                def reject_preflight(bc_args):
+                    if board == "doebrite":
+                        self.assertTrue(callable(bc_args.on_before_bcb_write))
+                        self.assertTrue(callable(bc_args.on_before_gpt_write))
+                    else:
+                        self.assertTrue(callable(bc_args.on_before_write))
+                    raise ValueError("preflight rejected")
+
+                args = SimpleNamespace(
+                    adb="adb", serial="test", adb_public_key=pub_path,
+                    slot="auto", expect_active_slot="a", expect_target_slot="b",
+                    work=work, execute=True, yes=True, usb_only=False,
+                    skip_bootchain=False, no_poweroff=True,
+                    donor_dir=None, donor_ota=None, download_donor=False,
+                )
+
+                with patch.object(root_adb, "ROLLBACK_DIR", rollback_dir), \
+                        patch.object(root_adb, "_RecoverySession", return_value=fake_sess), \
+                        patch.object(root_adb, "load_assets", return_value=(manifest, fake_shim, fake_bb)), \
+                        patch.object(root_adb, "copy_partition", side_effect=fake_copy_part), \
+                        patch.object(root_adb, "_upload_verified"), \
+                        patch.object(root_adb, "_check_doebrite_boot_header"), \
+                        patch.object(doebrite_bootchain, "is_shared_gpt", return_value=False), \
+                        patch.object(doebrite_bootchain, "wrap_boot_image",
+                                     return_value=(fake_boot, {"image_sha256": root_adb.sha(fake_boot), "payload_end": len(fake_boot)})), \
+                        patch.object(root_adb.install_bootchain, "install", side_effect=reject_preflight), \
+                        patch.object(doebrite_bootchain, "install", side_effect=reject_preflight), \
+                        patch.object(root_adb, "_write_mtd_blocks") as write_mock:
+                    with self.assertRaisesRegex(RuntimeError, "preflight rejected"):
+                        root_adb.install_live(args)
+                    write_mock.assert_not_called()
+                    shell_cmds = [c.args[0] for c in fake_sess.shell.call_args_list]
+                    self.assertFalse(any(" write " in cmd for cmd in shell_cmds), shell_cmds)
+                    events_text = (work / "events.jsonl").read_text(encoding="utf-8")
+                    self.assertNotIn("rollback-gpt-verified", events_text)
+                    self.assertNotIn("rollback-bootchain-verified", events_text)
 
 if __name__ == "__main__":
     unittest.main()

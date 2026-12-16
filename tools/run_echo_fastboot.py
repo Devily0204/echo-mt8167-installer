@@ -115,6 +115,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--detect-board", action="store_true", help="read-only Fastboot board detection")
+    parser.add_argument("--getvar-all", action="store_true", help="read-only Fastboot getvar:all diagnostics")
     parser.add_argument("--adb", help="adb executable; defaults to PATH")
     parser.add_argument("--libusb-dir", type=Path, help="Directory containing the host libusb-1.0.dll")
     parser.add_argument("--serial", default="0123456789ABCDEF")
@@ -125,9 +126,13 @@ def main(argv=None):
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
-    if not args.detect_board and not (args.check or args.execute):
-        parser.error("choose --check, --execute or --detect-board")
-    selected_mode = "detect" if args.detect_board else ("check" if args.check else "execute")
+    if not args.detect_board and not args.getvar_all and not (args.check or args.execute):
+        parser.error("choose --check, --execute, --detect-board, or --getvar-all")
+    selected_mode = (
+        "getvar_all" if args.getvar_all else
+        "detect" if args.detect_board else
+        ("check" if args.check else "execute")
+    )
     result = {"success": False, "mode": selected_mode,
               "bundle": str(args.bundle.resolve()) if args.bundle else None,
               "persistent_operations": []}
@@ -140,6 +145,11 @@ def main(argv=None):
                 if usb.backend.libusb1.get_backend(find_library=lambda name: str(library)) is None:
                     raise RuntimeError(f"Cannot load libusb from {library}")
             os.environ["PATH"] = str(args.libusb_dir.resolve()) + os.pathsep + os.environ.get("PATH", "")
+        if args.getvar_all:
+            fastboot_info = lk.getvar_all()
+            result.update(success=True, board=fastboot_info.get("board"), fastboot=fastboot_info)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
         if args.detect_board:
             board, fastboot_info = lk.detect_board()
             result.update(success=True, board=board, fastboot=fastboot_info)

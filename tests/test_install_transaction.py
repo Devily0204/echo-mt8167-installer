@@ -40,6 +40,12 @@ class TransactionChecks(unittest.TestCase):
                                           for name in ("boot_b", "system_b", "tee1", "brhgptpl_0")])
 
             def bootchain(args):
+                if failure == "bootchain-preflight":
+                    self.assertEqual(json.loads((transaction.work / "transaction.json").read_text())["dirty"], [])
+                    calls.append("bootchain-preflight")
+                    raise ValueError("preflight rejected board/LK before any write")
+                self.assertIsNotNone(args.on_before_write)
+                args.on_before_write()
                 self.assertIn("bootchain", json.loads((transaction.work / "transaction.json").read_text())["dirty"])
                 calls.append("bootchain")
                 device["tee1"] = b"new-tee1"
@@ -132,6 +138,14 @@ class TransactionChecks(unittest.TestCase):
         self.assertEqual(device, original)
         self.assertEqual(calls, ["snapshot"])
         self.assertEqual(report["state"], "aborted-before-writes")
+
+    def test_bootchain_preflight_rejection_never_marks_dirty_or_restores(self):
+        device, original, report, calls = self.simulate("bootchain-preflight")
+        self.assertEqual(device, original)
+        self.assertEqual(calls, ["snapshot", "bootchain-preflight"])
+        self.assertEqual(report["dirty"], [])
+        self.assertEqual(report["state"], "aborted-before-writes")
+        self.assertFalse(any(c.startswith("restore-") for c in calls))
 
     def test_success_keeps_installation_and_does_not_restore(self):
         device, original, report, calls = self.simulate()
@@ -393,6 +407,66 @@ class TransactionChecks(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "poweroff was confirmed.*persisting"):
                     installer.run(args)
                 rollback_mock.assert_not_called()
+
+    def test_doebrite_bcb_page_rollback_validates_geometry_digest_and_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "transaction"
+            t = installer.Transaction(SimpleNamespace(adb="adb", serial="test", work=work))
+            t.remote = "/tmp/test-transaction"
+            bcb_orig = bytearray(4096)
+            bcb_orig[0x360:0x365] = b"\x00ABB\x01"
+            bcb_orig[0x365] = 0x7F
+            bcb_orig[0x366] = 0x7E
+            bcb_bytes = bytes(bcb_orig)
+            bcb_sha = hashlib.sha256(bcb_bytes).hexdigest()
+            (work / "bootchain").mkdir()
+            (work / "bootchain" / "original-bcb-page.bin").write_bytes(bcb_bytes)
+            t.save(
+                board="doebrite", active="a", target="b", dirty=["bcb"],
+                inventory=[dict(name="misc", index=9, size=0x200000, erase_size=installer.BLOCK)],
+                bcb_page_sha256=bcb_sha,
+            )
+
+            # Resume from disk and exercise restore_bcb_page through real device() geometry check.
+            resumed = installer.Transaction(SimpleNamespace(adb="adb", serial="test", work=work), resume=True)
+            resumed.remote = "/tmp/test-transaction"
+            calls = []
+            uploaded = {}
+
+            def shell(cmd):
+                calls.append(cmd)
+                if "bcb-write-page" in cmd:
+                    return "BCB committed"
+                if "bcb-read-page" in cmd:
+                    uploaded[cmd.split()[-1]] = bcb_bytes
+                    return ""
+                if "bcb-status" in cmd:
+                    return "record_block=2 slot_a=7f slot_b=7e"
+                return ""
+
+            def upload(src, dst, exp):
+                self.assertEqual(exp, bcb_sha)
+                uploaded[dst] = src.read_bytes()
+
+            with patch.object(resumed, "bind"), \
+                    patch.object(resumed, "upload", side_effect=upload), \
+                    patch.object(resumed, "shell", side_effect=shell), \
+                    patch.object(resumed, "remote_digest", side_effect=lambda p: hashlib.sha256(uploaded[p]).hexdigest()):
+                resumed.restore_bcb_page()
+            self.assertTrue(any("bcb-write-page /dev/mtd/mtd9 " in c for c in calls), calls)
+            self.assertTrue(any("bcb-read-page /dev/mtd/mtd9 " in c for c in calls), calls)
+
+            # Tampered local BCB snapshot must be rejected BEFORE any bcb-write-page call!
+            tampered = bytearray(bcb_bytes)
+            tampered[0x10] ^= 0xFF
+            (work / "bootchain" / "original-bcb-page.bin").write_bytes(bytes(tampered))
+            bad_calls = []
+            with patch.object(resumed, "bind"), \
+                    patch.object(resumed, "shell", side_effect=lambda c: bad_calls.append(c) or ""):
+                with self.assertRaisesRegex(ValueError, "differs from persisted journal digest"):
+                    resumed.restore_bcb_page()
+            self.assertEqual(bad_calls, [])
 
 if __name__ == "__main__":
     unittest.main()

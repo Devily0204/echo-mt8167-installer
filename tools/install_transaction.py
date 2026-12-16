@@ -11,7 +11,7 @@ import subprocess
 import uuid
 from types import SimpleNamespace
 
-from backup_device import capture, copy_partition, partitions, storage_mounts
+from backup_device import assert_restorable_backup, capture, copy_partition, partitions, storage_mounts
 import finish_install
 import install_bootchain
 import install_slot
@@ -45,6 +45,7 @@ class Transaction:
         self.locked = False
         self.remote = None
         if resume:
+            assert_restorable_backup(self.work)
             self.report = json.loads((self.work / "transaction.json").read_text())
             self.board = self.report.get("board")
         else:
@@ -410,6 +411,37 @@ class Transaction:
             raise ValueError("Rollback readback differs: " + item["name"])
         self.event("rollback-verified", region=item["name"], unchanged=unchanged)
 
+    def restore_bcb_page(self):
+        bcb_file = self.work / "bootchain" / "original-bcb-page.bin"
+        if not bcb_file.is_file():
+            raise FileNotFoundError(f"Missing Doebrite BCB page snapshot: {bcb_file}")
+        expected_sha = self.report.get("bcb_page_sha256")
+        if not expected_sha:
+            raise ValueError("Missing persisted bcb_page_sha256 in transaction journal; refusing unverified BCB restore")
+        raw = bcb_file.read_bytes()
+        if len(raw) != 4096:
+            raise ValueError(f"Unexpected BCB page snapshot size: {len(raw)}")
+        if raw[0x360:0x365] != b"\x00ABB\x01":
+            raise ValueError("BCB page snapshot failed Amazon RR signature validation")
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError("BCB page snapshot SHA-256 differs from persisted journal digest")
+        misc = next(p for p in self.report["inventory"] if p["name"] == "misc")
+        misc_dev = self.device(dict(name="misc", kind="mtd", size=misc["size"]))
+        remote_bcb = self.remote + "/restore-bcb-page.bin"
+        remote_bcb_rb = self.remote + "/restore-bcb-rb.bin"
+        self.upload(bcb_file, remote_bcb, expected_sha)
+        self.bind()
+        self.shell(f"{self.remote}/crumpet-rollback-mtd bcb-write-page {misc_dev} {remote_bcb}")
+        self.shell(f"{self.remote}/crumpet-rollback-mtd bcb-read-page {misc_dev} {remote_bcb_rb}")
+        if self.remote_digest(remote_bcb_rb) != expected_sha:
+            raise RuntimeError("BCB page rollback full-page readback digest mismatch")
+        status = self.shell(f"{self.remote}/crumpet-rollback-mtd bcb-status {misc_dev}")
+        expected_a, expected_b = f"slot_a={raw[0x365]:02x}", f"slot_b={raw[0x366]:02x}"
+        if expected_a not in status or expected_b not in status:
+            raise RuntimeError(f"BCB page rollback verification mismatch: {status!r}")
+        self.event("rollback-bcb-verified", sha256=expected_sha)
+
     def rollback(self):
         if not self.report["dirty"]:
             self.recovery_status(state="aborted-before-writes")
@@ -441,6 +473,11 @@ class Transaction:
                 self.restore_item(entries[name])
             except BaseException as error:
                 errors.append(name + ": " + str(error))
+        if "bcb" in self.report["dirty"]:
+            try:
+                self.restore_bcb_page()
+            except BaseException as error:
+                errors.append("bcb: " + str(error))
         if errors:
             self.recovery_status(state="rollback-required", rollback_errors=errors)
             raise RuntimeError("ROLLBACK INCOMPLETE; keep RAM recovery powered. " + "; ".join(errors))
@@ -453,21 +490,30 @@ class Transaction:
 
 
 def run(args, adb_public_key=None):
+    assert_restorable_backup(args.images)
     for name in install_slot.FILES:
         if not (args.images / name).is_file():
             raise ValueError("Missing image: " + name)
+        assert_restorable_backup(args.images / name)
     files = install_slot.provisions(args.config, adb_public_key)
     transaction = Transaction(args)
     try:
         transaction.acquire()
         transaction.snapshot()
-        transaction.dirty("bootchain")
+        mark_bootchain_dirty = lambda: transaction.dirty("bootchain")
+        mark_bcb_dirty = lambda: transaction.dirty("bcb")
+        record_bcb_snapshot = lambda page_sha, sa, sb: transaction.save(
+            bcb_page_sha256=page_sha, bcb_original_slots=[sa, sb]
+        )
         if transaction.report.get("board") == "doebrite":
             import doebrite_bootchain
             doebrite_bootchain.install(SimpleNamespace(
                 adb=args.adb, serial=args.serial,
                 work=args.work / "bootchain", ensure=True, execute=True, yes=True,
                 helper=transaction.remote + "/crumpet-rollback-mtd",
+                on_bcb_snapshot=record_bcb_snapshot,
+                on_before_bcb_write=mark_bcb_dirty,
+                on_before_gpt_write=mark_bootchain_dirty,
             ))
         else:
             install_bootchain.install(SimpleNamespace(
@@ -477,6 +523,7 @@ def run(args, adb_public_key=None):
                 donor_dir=getattr(args, "donor_dir", None),
                 donor_ota=getattr(args, "donor_ota", None),
                 download_donor=bool(getattr(args, "download_donor", False)),
+                on_before_write=mark_bootchain_dirty,
             ))
         transaction.bind()
         transaction.dirty("slot")

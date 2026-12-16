@@ -12,6 +12,12 @@ import struct
 import subprocess
 import sys
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from backup_device import assert_restorable_backup  # noqa: E402
+
 
 FILES = ("boot.img", "system.img")
 
@@ -72,6 +78,9 @@ def provisions(path, adb_public_key=None):
 
 
 def install(args, files, record=None, activate=True, bind=None):
+    assert_restorable_backup(args.images)
+    for name in FILES:
+        assert_restorable_backup(args.images / name)
     adb = [args.adb, "-s", args.serial]
 
     def shell(command, contents=None):
@@ -309,9 +318,11 @@ def main():
     parser.add_argument("--check", action="store_true", help="check file presence and config offline")
     args = parser.parse_args()
     try:
+        assert_restorable_backup(args.images)
         for name in FILES:
             if not (args.images / name).is_file():
                 raise ValueError(f"Missing image file: {args.images / name}")
+            assert_restorable_backup(args.images / name)
         files = provisions(args.config, args.adb_public_key)
         print("EchoMuse data setup enabled" if files else "Image installation only", flush=True)
         if not args.check:

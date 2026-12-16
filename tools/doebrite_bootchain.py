@@ -493,9 +493,11 @@ def parse_bcb_status(text: str) -> tuple[int, int]:
     return int(match.group(1), 16), int(match.group(2), 16)
 
 
-def ensure_bcb_success(shell, helper: str, misc_device: str) -> tuple[int, int]:
+def ensure_bcb_success(shell, helper: str, misc_device: str, on_before_write=None) -> tuple[int, int]:
     slot_a, slot_b = parse_bcb_status(shell(f"{helper} bcb-status {misc_device}"))
     if not (slot_a & BCB_MASK_SUCCESS and slot_b & BCB_MASK_SUCCESS):
+        if on_before_write is not None:
+            on_before_write()
         for slot in ("a", "b"):
             shell(f"{helper} bcb-success {misc_device} {slot}")
         slot_a, slot_b = parse_bcb_status(shell(f"{helper} bcb-status {misc_device}"))
@@ -638,57 +640,143 @@ def install(args) -> None:
         if not already_64m:
             shell(f"{helper} check {boot0_dev} 0 {BOOT0_SIZE}")
         bcb_snapshot_bytes = None
+        bcb_snapshot_sha = None
         if bcb_needs_repair:
-            shell(f"{helper} bcb-read {misc_dev} {remote_bcb_orig}")
+            shell(f"{helper} bcb-read-page {misc_dev} {remote_bcb_orig}")
             bcb_snapshot_bytes = _adb_capture(adb, "exec-out", "cat " + remote_bcb_orig)
-            (work / "original-bcb.bin").write_bytes(bcb_snapshot_bytes)
+            _require(len(bcb_snapshot_bytes) == 4096,
+                     f"Unexpected BCB page snapshot size: {len(bcb_snapshot_bytes)} (expected 4096)")
+            _require(bcb_snapshot_bytes[0x360:0x365] == b"\x00ABB\x01",
+                     "BCB page snapshot failed Amazon RR signature check")
+            _require(bcb_snapshot_bytes[0x365] == slot_a and bcb_snapshot_bytes[0x366] == slot_b,
+                     "BCB page snapshot slot bytes disagree with bcb-status")
+            (work / "original-bcb-page.bin").write_bytes(bcb_snapshot_bytes)
+            bcb_snapshot_sha = _sha(bcb_snapshot_bytes)
+            report["bcb"]["original_page_sha256"] = bcb_snapshot_sha
+            (work / "install-plan.json").write_text(json.dumps(report, indent=2) + "\n")
+            on_bcb_snapshot = getattr(args, "on_bcb_snapshot", None)
+            if on_bcb_snapshot is not None:
+                on_bcb_snapshot(bcb_snapshot_sha, slot_a, slot_b)
+            event("bcb-snapshot-verified", sha256=bcb_snapshot_sha,
+                  slot_a=f"{slot_a:02x}", slot_b=f"{slot_b:02x}")
         shell("sync")
 
         def restore_bcb() -> None:
-            if bcb_snapshot_bytes is None:
+            if bcb_snapshot_bytes is None or bcb_snapshot_sha is None:
                 return
             bind_device(expect_original_boot0=False)
-            local_bcb = work / "original-bcb.bin"
+            local_bcb = work / "original-bcb-page.bin"
+            local_raw = local_bcb.read_bytes()
+            if len(local_raw) != 4096 or _sha(local_raw) != bcb_snapshot_sha:
+                raise ValueError("Local original-bcb-page.bin changed or corrupted before rollback")
             shell(f"rm -f {shlex.quote(remote_bcb_orig)}")
             subprocess.run(adb + ["push", str(local_bcb), remote_bcb_orig],
                            check=True, capture_output=True, timeout=120)
-            if _sha(_adb_capture(adb, "exec-out", "cat " + remote_bcb_orig)) != _sha(bcb_snapshot_bytes):
+            if _sha(_adb_capture(adb, "exec-out", "cat " + remote_bcb_orig)) != bcb_snapshot_sha:
                 raise ValueError("BCB restore upload readback mismatch")
-            shell(f"{helper} bcb-write {misc_dev} {remote_bcb_orig}")
-            event("rollback-bcb-verified", sha256=_sha(bcb_snapshot_bytes))
+            shell(f"{helper} bcb-write-page {misc_dev} {remote_bcb_orig}")
+            remote_bcb_rb = f"{remote_dir}/bcb-rb.bin"
+            shell(f"{helper} bcb-read-page {misc_dev} {remote_bcb_rb}")
+            rb_bytes = _adb_capture(adb, "exec-out", "cat " + remote_bcb_rb)
+            if _sha(rb_bytes) != bcb_snapshot_sha:
+                raise RuntimeError("BCB page restore full-page readback mismatch")
+            cur_a, cur_b = parse_bcb_status(shell(f"{helper} bcb-status {misc_dev}"))
+            if (cur_a, cur_b) != (slot_a, slot_b):
+                raise RuntimeError(
+                    f"BCB restore verification mismatch: got ({cur_a:#04x}, {cur_b:#04x}), "
+                    f"expected ({slot_a:#04x}, {slot_b:#04x})"
+                )
+            event("rollback-bcb-verified", sha256=bcb_snapshot_sha,
+                  slot_a=f"{cur_a:02x}", slot_b=f"{cur_b:02x}")
 
-        def write(item: dict, kind: str) -> None:
+        prepared_new_gpt_sha = None
+
+        def prepare(item: dict, kind: str) -> None:
+            nonlocal prepared_new_gpt_sha
             bind_device(expect_original_boot0=(kind == "new"))
             data = item[kind]
+            expected_sha = _sha(data)
+            if kind == "new" and prepared_new_gpt_sha == expected_sha:
+                if _sha(_adb_capture(adb, "exec-out", "cat " + remote_new)) == expected_sha:
+                    return
             local = work / f"brhgptpl_0-{kind}.bin"
             local.write_bytes(data)
             shell(f"rm -f {shlex.quote(remote_new)}")
             subprocess.run(adb + ["push", str(local), remote_new],
                            check=True, capture_output=True, timeout=300)
-            if _sha(_adb_capture(adb, "exec-out", "cat " + remote_new)) != _sha(data):
+            if _sha(_adb_capture(adb, "exec-out", "cat " + remote_new)) != expected_sha:
                 raise ValueError("ADB upload readback mismatch")
+            if kind == "new":
+                prepared_new_gpt_sha = expected_sha
+
+        def write(item: dict, kind: str) -> None:
             shell(f"{helper} write {boot0_dev} 0 {remote_new}")
 
         def read(item: dict) -> bytes:
             shell(f"{helper} read {boot0_dev} 0 {BOOT0_SIZE} {remote_rb}")
             return _adb_capture(adb, "exec-out", "cat " + remote_rb)
 
+        bcb_attempted = False
         bcb_repaired = False
+        slot_a_final, slot_b_final = slot_a, slot_b
+        on_before_write = getattr(args, "on_before_write", None)
+        on_before_bcb_write = getattr(args, "on_before_bcb_write", None)
+        on_before_gpt_write = getattr(args, "on_before_gpt_write", None)
+        write_notified = False
+
+        def notify_bcb_write() -> None:
+            nonlocal write_notified
+            if on_before_bcb_write is not None:
+                on_before_bcb_write()
+            elif not write_notified and on_before_write is not None:
+                write_notified = True
+                on_before_write()
+
+        def notify_gpt_write() -> None:
+            nonlocal write_notified
+            if on_before_gpt_write is not None:
+                on_before_gpt_write()
+            elif not write_notified and on_before_write is not None:
+                write_notified = True
+                on_before_write()
+
+        gpt_item = None if already_64m else dict(name="brhgptpl_0", old=original, new=patched)
+        # Stage and verify the new GPT image BEFORE any BCB NAND write so an
+        # upload/readback failure never mutates NAND or triggers BCB rollback.
+        if gpt_item is not None:
+            prepare(gpt_item, "new")
+
         try:
             if bcb_needs_repair:
                 bind_device(expect_original_boot0=(not already_64m))
-                slot_a, slot_b = ensure_bcb_success(shell, helper, misc_dev)
+
+                def _before_bcb_nand_write() -> None:
+                    nonlocal bcb_attempted
+                    notify_bcb_write()
+                    bcb_attempted = True
+
+                slot_a_after, slot_b_after = ensure_bcb_success(
+                    shell, helper, misc_dev, on_before_write=_before_bcb_nand_write
+                )
                 bcb_repaired = True
-                event("bcb-verified", slot_a=f"{slot_a:02x}", slot_b=f"{slot_b:02x}", repaired=True)
-            if not already_64m:
-                item = dict(name="brhgptpl_0", old=original, new=patched)
+                slot_a_final, slot_b_final = slot_a_after, slot_b_after
+                event("bcb-verified", slot_a=f"{slot_a_after:02x}", slot_b=f"{slot_b_after:02x}", repaired=True)
+            if gpt_item is not None:
                 try:
-                    apply_regions([item], write, read, event, lambda: (
-                        _require(_sha(_adb_capture(adb, "exec-out", "cat " + boot0_dev)) == _sha(patched),
-                                 "Full brhgptpl_0 readback mismatch"),
-                        _require(_adb_capture(adb, "exec-out", "cat " + lk_dev) == lk_bytes,
-                                 "LK partition changed during install"),
-                    ))
+                    apply_regions(
+                        [gpt_item],
+                        write,
+                        read,
+                        event,
+                        lambda: (
+                            _require(_sha(_adb_capture(adb, "exec-out", "cat " + boot0_dev)) == _sha(patched),
+                                     "Full brhgptpl_0 readback mismatch"),
+                            _require(_adb_capture(adb, "exec-out", "cat " + lk_dev) == lk_bytes,
+                                     "LK partition changed during install"),
+                        ),
+                        prepare=prepare,
+                        on_before_write=notify_gpt_write,
+                    )
                 finally:
                     try:
                         current = _adb_capture(adb, "exec-out", "cat " + boot0_dev)
@@ -701,7 +789,7 @@ def install(args) -> None:
                 (work / "brhgptpl_0-old.bin").write_bytes(original)
                 (work / "brhgptpl_0-new.bin").write_bytes(patched)
         except BaseException:
-            if bcb_repaired:
+            if bcb_attempted:
                 try:
                     restore_bcb()
                 except Exception as rb_err:
@@ -710,7 +798,7 @@ def install(args) -> None:
 
         report["bootchain_state"] = "already-installed" if already_64m else "installed"
         report["bootchain_sha256"] = _sha(patched)
-        report["bcb"] = dict(slot_a=f"{slot_a:02x}", slot_b=f"{slot_b:02x}", repaired=bcb_repaired)
+        report["bcb"] = dict(slot_a=f"{slot_a_final:02x}", slot_b=f"{slot_b_final:02x}", repaired=bcb_repaired)
         (work / "install-plan.json").write_text(json.dumps(report, indent=2) + "\n")
         event("install-complete", sha256=_sha(patched), reboot=shared_gpt)
     finally:

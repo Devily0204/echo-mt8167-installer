@@ -386,7 +386,9 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported boot_a MTD size"):
             backup_device.partitions(bad_table)
 
-    def _run_mocked_install(self, *, execute: bool, inject_write_fail: bool = False):
+    def _run_mocked_install(self, *, execute: bool, inject_write_fail: bool = False,
+                            inject_bcb_fail: bool = False, inject_upload_fail: bool = False,
+                            bcb_a: int = 0x7F, bcb_b: int = 0x8E):
         import tempfile
         from types import SimpleNamespace
 
@@ -396,17 +398,22 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
         lk_img[0x200:0x200 + dbc.LK_DSIZE] = bytes((i * 13 + 7) & 0xFF for i in range(dbc.LK_DSIZE))
         lk_img = bytes(lk_img)
         idme = b"IDME-TEST-UNIT-1" + bytes(0x1000 - 16)
-        orig_bcb = b"\x00ABB\x01\x7f\x8e" + bytes(4096 - 7)
+        orig_bcb_buf = bytearray(4096)
+        orig_bcb_buf[0x360:0x365] = b"\x00ABB\x01"
+        orig_bcb_buf[0x365] = bcb_a
+        orig_bcb_buf[0x366] = bcb_b
+        orig_bcb = bytes(orig_bcb_buf)
         state = {
             "brhgptpl_0": stock_b0,
             "lk_a": lk_img,
             "idme_nand": idme,
-            "bcb_a": 0x7F,
-            "bcb_b": 0x8E,
+            "bcb_a": bcb_a,
+            "bcb_b": bcb_b,
             "bcb_raw": orig_bcb,
             "files": {},
             "writes": [],
             "failed_once": False,
+            "callbacks": [],
         }
         mtd_table = (
             "dev: size erasesize name\n"
@@ -448,20 +455,28 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
                     return b"0\n"
                 if "bcb-status" in cmd:
                     return f"record_block=1 slot_a={state['bcb_a']:02x} slot_b={state['bcb_b']:02x}\n".encode()
-                if "bcb-read" in cmd:
+                if "bcb-read-page" in cmd:
                     dest = cmd.split()[-1]
                     state["files"][dest] = state["bcb_raw"]
                     return b""
-                if "bcb-write" in cmd:
+                if "bcb-write-page" in cmd:
                     src = cmd.split()[-1]
-                    state["bcb_raw"] = state["files"][src]
-                    state["bcb_a"], state["bcb_b"] = state["bcb_raw"][5], state["bcb_raw"][6]
-                    state["writes"].append("bcb-write")
+                    data = state["files"][src]
+                    self.assertEqual(len(data), 4096)
+                    state["bcb_raw"] = data
+                    state["bcb_a"], state["bcb_b"] = data[0x365], data[0x366]
+                    state["writes"].append("bcb-write-page")
                     return b""
                 if "bcb-success" in cmd:
                     slot = cmd.split()[-1]
+                    if inject_bcb_fail and slot == "b":
+                        raise RuntimeError("simulated second bcb-success failure")
                     key = "bcb_" + slot
                     state[key] = (state[key] & 0x0F) | 0x80
+                    buf = bytearray(state["bcb_raw"])
+                    buf[0x365] = state["bcb_a"]
+                    buf[0x366] = state["bcb_b"]
+                    state["bcb_raw"] = bytes(buf)
                     state["writes"].append(f"bcb-success:{slot}")
                     return b""
                 if " write /dev/mtd/mtd0 0 " in cmd:
@@ -484,7 +499,10 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
         def fake_run(cmd, **kwargs):
             if "push" in cmd:
                 idx = cmd.index("push")
-                state["files"][cmd[idx + 2]] = Path(cmd[idx + 1]).read_bytes()
+                payload = Path(cmd[idx + 1]).read_bytes()
+                if inject_upload_fail and "gpt64.bin" in cmd[idx + 2]:
+                    payload = b"\x00" * len(payload)
+                state["files"][cmd[idx + 2]] = payload
                 return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
             raise AssertionError(cmd)
 
@@ -494,20 +512,25 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
                 adb="adb", serial="0123456789ABCDEF", work=work,
                 helper="/sbin/crumpet-rollback-mtd", ensure=True,
                 execute=execute, yes=execute,
+                on_before_bcb_write=lambda: state["callbacks"].append("bcb"),
+                on_before_gpt_write=lambda: state["callbacks"].append("gpt"),
             )
             with patch.object(dbc, "_adb_capture", side_effect=fake_capture), \
                  patch.object(dbc.subprocess, "run", side_effect=fake_run), \
                  patch.object(dbc, "LK_BODY_SHA256", hashlib.sha256(lk_img[0x200:0x200 + dbc.LK_DSIZE]).hexdigest()):
-                if inject_write_fail:
-                    with self.assertRaises(RuntimeError):
+                if inject_write_fail or inject_bcb_fail or inject_upload_fail:
+                    with self.assertRaises((RuntimeError, ValueError)):
                         dbc.install(args)
                 else:
                     dbc.install(args)
+            events_text = (work / "events.jsonl").read_text(encoding="utf-8") if (work / "events.jsonl").is_file() else ""
+            state["events"] = events_text
             return state, stock_b0, orig_bcb
 
     def test_dry_run_never_mutates_bcb_or_boot0(self):
         state, stock_b0, orig_bcb = self._run_mocked_install(execute=False)
         self.assertEqual(state["writes"], [])
+        self.assertEqual(state["callbacks"], [])
         self.assertEqual(state["brhgptpl_0"], stock_b0)
         self.assertEqual(state["bcb_a"], 0x7F)
         self.assertEqual(state["bcb_raw"], orig_bcb)
@@ -519,7 +542,53 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
         self.assertEqual(state["bcb_b"], 0x8E)
         self.assertEqual(state["bcb_raw"], orig_bcb)
         self.assertGreaterEqual(state["writes"].count("mtd0-write"), 2)
-        self.assertIn("bcb-write", state["writes"])
+        self.assertIn("bcb-write-page", state["writes"])
+        self.assertIn("rollback-bcb-verified", state["events"])
+        self.assertNotIn("rollback-bcb-failed", state["events"])
+        self.assertEqual(state["callbacks"], ["bcb", "gpt"])
+
+    def test_partial_bcb_repair_failure_restores_first_slot_and_skips_gpt(self):
+        state, stock_b0, orig_bcb = self._run_mocked_install(
+            execute=True, inject_bcb_fail=True, bcb_a=0x7F, bcb_b=0x7E
+        )
+        self.assertEqual(state["brhgptpl_0"], stock_b0)
+        self.assertEqual(state["bcb_a"], 0x7F)
+        self.assertEqual(state["bcb_b"], 0x7E)
+        self.assertEqual(state["bcb_raw"], orig_bcb)
+        self.assertIn("bcb-success:a", state["writes"])
+        self.assertIn("bcb-write-page", state["writes"])
+        self.assertIn("rollback-bcb-verified", state["events"])
+        self.assertNotIn("rollback-bcb-failed", state["events"])
+        self.assertNotIn("mtd0-write", state["writes"])
+        self.assertEqual(state["callbacks"], ["bcb"])
+
+    def test_upload_mismatch_before_gpt_write_triggers_zero_mtd_writes(self):
+        state, stock_b0, _orig_bcb = self._run_mocked_install(
+            execute=True, inject_upload_fail=True, bcb_a=0x8F, bcb_b=0x8E
+        )
+        self.assertEqual(state["brhgptpl_0"], stock_b0)
+        self.assertEqual(state["writes"], [])
+        self.assertEqual(state["callbacks"], [])
+
+    def test_upload_mismatch_with_pending_bcb_repair_triggers_zero_mtd_or_bcb_writes(self):
+        state, stock_b0, orig_bcb = self._run_mocked_install(
+            execute=True, inject_upload_fail=True, bcb_a=0x7F, bcb_b=0x7E
+        )
+        self.assertEqual(state["brhgptpl_0"], stock_b0)
+        self.assertEqual(state["bcb_raw"], orig_bcb)
+        self.assertEqual(state["writes"], [])
+        self.assertEqual(state["callbacks"], [])
+
+    def test_ensure_bcb_success_read_failure_does_not_invoke_on_before_write(self):
+        notified = []
+
+        def fail_status(command):
+            raise RuntimeError("status read failed")
+
+        with self.assertRaisesRegex(RuntimeError, "status read failed"):
+            dbc.ensure_bcb_success(fail_status, "/tmp/h", "/dev/mtd/mtd9",
+                                   on_before_write=lambda: notified.append(True))
+        self.assertEqual(notified, [])
 
 
 if __name__ == "__main__":

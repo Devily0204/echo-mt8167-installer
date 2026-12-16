@@ -636,6 +636,46 @@ class BootchainChecks(unittest.TestCase):
                           lambda p: state[0], lambda *a, **k: None, fail)
         self.assertEqual(state[0], b"old")
 
+    def test_prepare_failure_before_first_write_triggers_zero_writes_or_callback(self):
+        plan = [dict(name="0", old=b"old", new=b"new")]
+        writes = []
+        notified = []
+
+        def fail_prepare(item, kind):
+            raise ValueError("ADB upload changed")
+
+        with self.assertRaisesRegex(ValueError, "ADB upload changed"):
+            apply_regions(
+                plan,
+                lambda item, kind: writes.append((item["name"], kind)),
+                lambda item: b"old",
+                lambda *a, **k: None,
+                prepare=fail_prepare,
+                on_before_write=lambda: notified.append(True),
+            )
+        self.assertEqual(writes, [])
+        self.assertEqual(notified, [])
+
+    def test_event_failure_before_first_write_triggers_zero_writes_or_callback(self):
+        plan = [dict(name="0", old=b"old", new=b"new")]
+        writes = []
+        notified = []
+
+        def fail_event(kind, **_kw):
+            if kind == "write":
+                raise OSError("disk full")
+
+        with self.assertRaisesRegex(OSError, "disk full"):
+            apply_regions(
+                plan,
+                lambda item, kind: writes.append((item["name"], kind)),
+                lambda item: b"old",
+                fail_event,
+                on_before_write=lambda: notified.append(True),
+            )
+        self.assertEqual(writes, [])
+        self.assertEqual(notified, [])
+
 
 if __name__ == "__main__":
     unittest.main()

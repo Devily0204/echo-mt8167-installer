@@ -1,12 +1,72 @@
-Echo MT8167 Mini-Linux RAM Recovery & Host Installer
+Echo MT8167 Mini-Linux RAM Recovery & Host Installer — Third-Party Notices
 
-Third-party open-source components (separate standalone executables, not linked
-into original code):
-- `assets/root-adb/busybox`: statically linked ARM BusyBox v1.38.0 (GPLv2,
-  https://busybox.net/).
-- Standalone `adbd` built in CI from upstream AOSP/Arduino `adbd`
-  (Apache-2.0, https://github.com/arduino/adbd).
+This distribution includes the following standalone third-party open-source
+executables (separate executables, not linked into original project code):
 
-No Amazon firmware binaries are stored in this repository. Required signed
-Fire OS stock components are fetched on demand from Amazon's official OTA CDN
-and verified against pinned SHA-256 hashes.
+-------------------------------------------------------------------------------
+1. BusyBox 1.36.1 (GNU General Public License, Version 2)
+-------------------------------------------------------------------------------
+- Project:   BusyBox (https://busybox.net/)
+- Copyright: Copyright (C) 1998-2023 Erik Andersen, Rob Landley, Denys Vlasenko
+             and others.
+- License:   GNU General Public License, Version 2 (GPLv2) — full text in
+             `licenses/GPL-2.0.txt`.
+- Build:     Compiled in CI (`recovery/build_binaries.sh`) from the unmodified
+             official upstream `busybox-1.36.1.tar.bz2` source archive as a
+             statically linked ARM executable (`sbin/busybox` inside
+             `assets/recovery/crumpet-initramfs.cpio.gz` and
+             `assets/root-adb/busybox` in the packaged release archive).
+- Corresponding Source (GPLv2 Section 3):
+             The complete corresponding source code (`busybox-1.36.1.tar.bz2`,
+             the exact `.config` used, and the self-contained build scripts in
+             `recovery/`) is distributed alongside every binary release and CI
+             artifact in `echo-mt8167-third-party-sources.tar.gz`.
+
+-------------------------------------------------------------------------------
+2. Standalone `adbd` — Arduino / AOSP ADB Daemon (Apache License, Version 2.0)
+-------------------------------------------------------------------------------
+- Upstream:  https://github.com/arduino/adbd (pinned commit
+             `07f091cd595d61555bb857096532c8a9d7d81291`, derived from Android
+             Open Source Project `system/core/adb`, `libcutils`, and `libbase`).
+- Copyright: Copyright (C) 2006-2016 The Android Open Source Project and
+             contributors. Full upstream copyright and NOTICE texts are
+             preserved in `licenses/adbd-NOTICE.txt`.
+- License:   Apache License, Version 2.0 — full text in
+             `licenses/Apache-2.0.txt`.
+- Modifications (Apache-2.0 Section 4(b)):
+             Compiled as a statically linked ARM binary (`sbin/adbd` inside
+             `assets/recovery/crumpet-initramfs.cpio.gz`) by
+             `recovery/build_binaries.sh` with prominent modification notices
+             inserted into each changed file:
+             * `include/cutils/threads.h` and `libcutils/threads.c`: guard
+               legacy `gettid()` declaration/definition for glibc >= 2.30.
+             * `adb/adb.cpp`: replace `<sys/capability.h>` include with
+               `<linux/capability.h>`.
+             * `adb_auth_noauth.cpp`: minimal no-auth stub compiled with
+               `-DALLOW_ADBD_ROOT=1 -DALLOW_ADBD_NO_AUTH=1` for USB-only RAM
+               recovery.
+
+-------------------------------------------------------------------------------
+3. GNU C Library — glibc (GNU Lesser General Public License, Version 2.1)
+-------------------------------------------------------------------------------
+- Project:   The GNU C Library (https://www.gnu.org/software/libc/)
+- License:   GNU Lesser General Public License, Version 2.1 (LGPLv2.1) — full
+             text in `licenses/LGPL-2.1.txt`.
+- Usage:     The static ARM executables in `assets/recovery/crumpet-initramfs.cpio.gz`,
+             `assets/root-adb/busybox`, and `assets/rollback/` are statically
+             linked against the Ubuntu/Debian `libc6-dev-armhf-cross` C library.
+- Relinking (LGPLv2.1 Section 6):
+             Complete source code and build scripts for every statically linked
+             executable (allowing relinking against any compatible glibc build)
+             together with the exact cross-toolchain package versions
+             (`TOOLCHAIN.txt`) are provided in
+             `echo-mt8167-third-party-sources.tar.gz`. The corresponding Ubuntu
+             glibc source package is available from Ubuntu's archive matching
+             the version recorded in `TOOLCHAIN.txt`.
+
+-------------------------------------------------------------------------------
+4. Amazon Firmware Components
+-------------------------------------------------------------------------------
+No Amazon firmware binaries are stored in this repository or in the release
+archive. Required signed Fire OS stock components are fetched on demand from
+Amazon's official OTA CDN and verified against pinned SHA-256 hashes.

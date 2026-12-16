@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -23,6 +24,7 @@ REQUIRED_BUNDLE_FILES = (
     "tools/sepolicy_patch.py",
     "tools/patch_fireos_root_adb.py",
     "tools/backup_device.py",
+    "tools/device_report.py",
     "tools/finish_install.py",
     "tools/run_echo_fastboot.py",
     "tools/build_echo_fastboot.py",
@@ -57,8 +59,8 @@ class WizardError(RuntimeError):
         self.step = step
 
 
-def run_checked(cmd: List[str], description: str) -> str:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+def run_checked(cmd: List[str], description: str, input_text: Optional[str] = None) -> str:
+    proc = subprocess.run(cmd, input=input_text, capture_output=True, text=True)
     if proc.returncode != 0:
         detail = "\n".join(s for s in (proc.stdout.strip(), proc.stderr.strip()) if s).strip()
         raise RuntimeError(f"{description} (exit code {proc.returncode}). {detail}")
@@ -324,8 +326,15 @@ def ensure_donor_bootchain(python_path: str, args: argparse.Namespace, bundle: P
 
 
 def validate_mode_flags(args: argparse.Namespace) -> None:
-    if args.bootchain_only and args.root_adb:
-        raise RuntimeError("--bootchain-only and --root-adb cannot be combined.")
+    modes = sum(bool(x) for x in (args.backup_only, args.bootchain_only, args.root_adb))
+    if modes > 1:
+        raise RuntimeError("--backup-only, --bootchain-only, and --root-adb cannot be combined.")
+    if args.backup_only and (args.images or (args.config and args.config != "-")):
+        raise RuntimeError("--backup-only cannot be combined with --images or --config.")
+    if args.privacy_backup and not args.backup_only:
+        raise RuntimeError("--privacy-backup can only be used together with --backup-only.")
+    if args.backup_dir and not args.backup_only:
+        raise RuntimeError("--backup-dir can only be used together with --backup-only.")
     if args.bootchain_only and (args.images or (args.config and args.config != "-")):
         raise RuntimeError("--bootchain-only cannot be combined with --images or --config.")
     if args.root_adb and args.images:
@@ -346,11 +355,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--recovery-ota", type=Path, help="Local Fire OS 6574.1 (NS65741/8149) OTA file for recovery kernel")
     parser.add_argument("--adb-public-key", type=Path, help="Public ADB key (adbkey.pub) for Mode 3")
     parser.add_argument("--download-donor", action="store_true", help="Auto-download NS6548 donor ranges (~2.2 MiB)")
+    parser.add_argument("--backup-only", action="store_true", help="Mode 0: backup + device diagnostics report only (no writes)")
+    parser.add_argument("--privacy-backup", action="store_true", help="With --backup-only: exclude personal partitions (idme_nand, persist, userdata) and redact logs")
+    parser.add_argument("--backup-dir", type=Path, help="With --backup-only: destination directory for the backup and diagnostics report")
     parser.add_argument("--bootchain-only", action="store_true", help="Mode 2: install/verify bootchain patch only")
     parser.add_argument("--root-adb", action="store_true", help="Mode 3: install bootchain patch + FireOS Root-ADB (USB + WLAN)")
     parser.add_argument("--usb-only", action="store_true", help="With --root-adb: enable USB Root-ADB only (disable tcp/5555)")
     parser.add_argument("--check-only", action="store_true", help="Validate tools, bundle files, and inputs offline")
     return parser
+
+
+def capture_fastboot_diagnostics(python_path: str, args: argparse.Namespace, bundle: Path = BUNDLE) -> Dict:
+    """Read Fastboot getvar:all and diagnostic probes without modifying the device."""
+    cmd = [python_path, str(bundle / "tools/run_echo_fastboot.py"), "--getvar-all"]
+    if args.libusb_dir:
+        cmd += ["--libusb-dir", str(args.libusb_dir.resolve())]
+    raw = run_checked(cmd, "Could not read Fastboot diagnostics from the connected device")
+    try:
+        info = json.loads(raw)
+        if not isinstance(info, dict) or not isinstance(info.get("fastboot"), dict):
+            raise ValueError("missing fastboot object")
+        return info
+    except (ValueError, KeyError, TypeError) as error:
+        raise RuntimeError("Could not parse Fastboot diagnostics output (raw output omitted for privacy).") from error
 
 
 def detect_fastboot_board(python_path: str, args: argparse.Namespace, bundle: Path = BUNDLE) -> str:
@@ -369,12 +396,12 @@ def detect_fastboot_board(python_path: str, args: argparse.Namespace, bundle: Pa
     return board
 
 
-def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: str = "crumpet", bundle: Path = BUNDLE) -> Path:
+def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: str = "crumpet", bundle: Path = BUNDLE, *, readonly: bool = False) -> Path:
     """Return path to a ready Fastboot RAM recovery bundle, assembling it on demand from
     assets/recovery/crumpet-initramfs.cpio.gz + Amazon OTA zImage-dtb when not prebuilt."""
     if board not in RECOVERY_BUNDLE_BY_BOARD:
         raise RuntimeError(f"Unsupported board: {board!r}")
-    candidates = RECOVERY_BUNDLE_BY_BOARD[board]
+    candidates = (f"{board}-recovery-ro.bin",) if readonly else RECOVERY_BUNDLE_BY_BOARD[board]
     initramfs = bundle / INITRAMFS_ASSET
     profile_path = bundle / "assets/bootchain/profile.json"
     expected_kernel_sha = None
@@ -394,6 +421,7 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
                 manifest_product = raw_product.strip().lower() if isinstance(raw_product, str) else ""
                 if (
                     manifest_product == board
+                    and bool(meta.get("readonly", False)) == readonly
                     and (not expected_kernel_sha or meta.get("kernel_sha256") == expected_kernel_sha)
                     and (not expected_ramdisk_sha or meta.get("ramdisk_sha256") == expected_ramdisk_sha)
                 ):
@@ -445,7 +473,7 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
     python_path = ensure_python_packages(python_path, [("keystone", "keystone-engine")], bundle)
     out_bundle = bundle / candidates[0]
     print(f"Assembling RAM recovery bundle locally: {out_bundle.name}", flush=True)
-    run_checked([
+    build_cmd = [
         python_path, str(bundle / "tools/build_echo_fastboot.py"),
         "--kernel", str(kernel_path),
         "--ramdisk", str(initramfs),
@@ -453,8 +481,11 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
         "--board", board,
         "--lk-loader",
         "--output", str(out_bundle),
-    ], "Could not build Fastboot RAM recovery bundle")
-    if board == "crumpet":
+    ]
+    if readonly:
+        build_cmd.append("--readonly")
+    run_checked(build_cmd, "Could not build Fastboot RAM recovery bundle")
+    if board == "crumpet" and not readonly:
         run_checked([
             python_path, str(bundle / "tools/device_data.py"),
             "--bundle", str(out_bundle),
@@ -488,15 +519,19 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
 
         step = "Installation mode"
         validate_mode_flags(args)
-        if not args.bootchain_only and not args.root_adb and not args.images and not args.config:
+        if not args.backup_only and not args.bootchain_only and not args.root_adb and not args.images and not args.config:
             print("Installation mode:", flush=True)
+            print("  0 - Backup & diagnostics only (no writes to device)", flush=True)
             print("  1 - Bootchain + Boot/System images (default)", flush=True)
             print("  2 - Bootchain only (keep existing Boot/System slots untouched)", flush=True)
             print("  3 - Bootchain + FireOS Root-ADB (USB + WLAN)", flush=True)
             while True:
-                choice = input("Select mode: Enter/1 = Images, 2/B = Boot patch only, 3/R = FireOS Root-ADB, Q = Quit: ").strip().lower()
+                choice = input("Select mode: 0 = Backup/Info only, Enter/1 = Images, 2/B = Boot patch only, 3/R = FireOS Root-ADB, Q = Quit: ").strip().lower()
                 if choice in ("q", "quit"):
                     raise RuntimeError("Cancelled.")
+                if choice in ("0", "backup", "info", "diag"):
+                    args.backup_only = True
+                    break
                 if choice in ("", "1"):
                     break
                 if choice in ("2", "b", "boot", "bootchain"):
@@ -509,8 +544,40 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
         resolved_config: Optional[Path] = None
         adb_key_args: List[str] = []
         root_adb_key: Optional[Path] = None
+        mode0_backup_dir: Optional[Path] = None
 
-        if args.bootchain_only:
+        if args.backup_only:
+            if not args.privacy_backup and not args.check_only and not args.backup_dir:
+                print("Backup type:", flush=True)
+                print("  1 - Full partition backup (all visible MTD partitions; excludes raw OOB/BBT — keep private!)", flush=True)
+                print("  2 - Privacy backup (sanitizes IDME/DTB/boot/logs, excludes persist/userdata — safe to share, NOT restorable)", flush=True)
+                while True:
+                    btype = input("Select backup type: Enter/1 = Full backup, 2/P = Privacy backup, Q = Quit: ").strip().lower()
+                    if btype in ("q", "quit"):
+                        raise RuntimeError("Cancelled.")
+                    if btype in ("", "1", "full", "bit"):
+                        break
+                    if btype in ("2", "p", "privacy"):
+                        args.privacy_backup = True
+                        break
+            backup_kind = (
+                "Privacy backup (sanitizes IDME/DTB/boot/logs, excludes persist/userdata — NOT restorable)"
+                if args.privacy_backup else "Full partition backup (all visible MTD partitions)"
+            )
+            print(f"Mode: Backup & diagnostics only — {backup_kind}. Read-only recovery (no UBI attach, zero NAND writes).", flush=True)
+            if args.check_only:
+                return
+            if args.backup_dir:
+                mode0_backup_dir = args.backup_dir.expanduser().resolve()
+            else:
+                prefix = "privacy" if args.privacy_backup else "full"
+                default_backup = bundle / f"private-backups/{prefix}-{uuid.uuid4().hex}"
+                print(f"Press Enter to use {default_backup}", flush=True)
+                raw_bk = input("New backup directory on the PC: ").strip().strip('"').strip("'")
+                mode0_backup_dir = Path(raw_bk).expanduser().resolve() if raw_bk else default_backup
+            if mode0_backup_dir.exists():
+                raise RuntimeError("The backup destination already exists. Choose a new directory for each backup.")
+        elif args.bootchain_only:
             print("Mode: Bootchain patch only. Boot/System slots, active slot, and Userdata will not be modified.", flush=True)
             if args.check_only:
                 return
@@ -588,6 +655,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
 
         step = "Fastboot and recovery"
         detected_board: Optional[str] = None
+        fastboot_diag: Optional[Dict] = None
         devices = get_adb_devices(adb_path)
         if not any(state == "recovery" for _, state in devices):
             print("To enter Fastboot on the Dot:", flush=True)
@@ -604,9 +672,49 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                 if check_fastboot_interface(python_path):
                     step = "Start RAM recovery"
                     python_path = ensure_python_packages(python_path, [("usb.core", "pyusb")], bundle)
-                    detected_board = detect_fastboot_board(python_path, args, bundle)
+                    if args.backup_only:
+                        step = "Fastboot diagnostics"
+                        fastboot_diag = capture_fastboot_diagnostics(python_path, args, bundle)
+                        import device_report
+                        fb_info = device_report.sanitize_fastboot(fastboot_diag, set()) or {}
+                        print(
+                            f"Fastboot getvar captured: product={fb_info.get('product') or '?'}, "
+                            f"lk={fb_info.get('lk_build_desc') or '?'}, "
+                            f"ram_recovery_supported={fb_info.get('ram_recovery_supported')}.",
+                            flush=True,
+                        )
+                        if not fb_info.get("ram_recovery_supported"):
+                            assert mode0_backup_dir is not None
+                            mode0_backup_dir.mkdir(parents=True, exist_ok=False)
+                            report_cmd = [
+                                python_path, str(bundle / "tools/device_report.py"),
+                                "--output", str(mode0_backup_dir),
+                            ]
+                            if args.privacy_backup:
+                                run_checked(
+                                    report_cmd + ["--privacy", "--fastboot-stdin"],
+                                    "Could not generate diagnostics report",
+                                    input_text=json.dumps(fastboot_diag),
+                                )
+                            else:
+                                fb_file = mode0_backup_dir / "fastboot-getvar-raw.json"
+                                fb_file.write_text(json.dumps(fastboot_diag, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                                run_checked(report_cmd + ["--fastboot-json", str(fb_file)],
+                                            "Could not generate diagnostics report")
+                            print(f"Fastboot diagnostics saved to: {mode0_backup_dir / 'device-report.txt'}", flush=True)
+                            print(
+                                "Full NAND backup was skipped because RAM recovery does not yet support this device/LK build: "
+                                f"{fb_info.get('unsupported_reason')}.",
+                                flush=True,
+                            )
+                            print("No data was written to the device. You can share device-report.txt (serial/MAC redacted).", flush=True)
+                            return
+                        detected_board = fb_info["board"]
+                        step = "Start RAM recovery"
+                    else:
+                        detected_board = detect_fastboot_board(python_path, args, bundle)
                     print(f"Detected Fastboot board: {detected_board}.", flush=True)
-                    recovery_bundle = ensure_recovery_bundle(python_path, args, detected_board, bundle)
+                    recovery_bundle = ensure_recovery_bundle(python_path, args, detected_board, bundle, readonly=bool(args.backup_only))
                     runner_cmd = [
                         python_path,
                         str(bundle / "tools/run_echo_fastboot.py"),
@@ -632,6 +740,61 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
         if detected_board is not None and detected_board != device:
             raise RuntimeError(f"Recovery board '{device}' differs from detected Fastboot board '{detected_board}'.")
         board = device
+        if args.backup_only:
+            assert mode0_backup_dir is not None
+            ro_prop = subprocess.run(rec_cmd + ["getprop ro.echo.readonly"], capture_output=True, text=True).stdout.strip()
+            if ro_prop != "1":
+                raise RuntimeError(
+                    "Mode 0 requires read-only RAM recovery (ro.echo.readonly=1) to guarantee zero NAND writes. "
+                    "Power-cycle into Fastboot and let Mode 0 start read-only RAM recovery."
+                )
+            step = "Backup and diagnostics"
+            backup_cmd = [
+                python_path, str(bundle / "tools/backup_device.py"),
+                "--adb", adb_path, "--serial", serial, "--output", str(mode0_backup_dir), "--readonly",
+            ]
+            if args.privacy_backup:
+                backup_cmd.append("--privacy")
+                print(f"Creating sanitized privacy backup (NOT restorable; persist/userdata excluded) in: {mode0_backup_dir}", flush=True)
+            else:
+                print(f"Backing up all visible NAND partitions to the PC: {mode0_backup_dir}", flush=True)
+            rc = subprocess.run(backup_cmd).returncode
+            if rc != 0:
+                raise RuntimeError("Backup failed. Check manifest.json in the backup directory.")
+            step = "Device diagnostics report"
+            report_cmd = [
+                python_path, str(bundle / "tools/device_report.py"),
+                "--output", str(mode0_backup_dir),
+                "--adb", adb_path, "--serial", serial,
+            ]
+            if args.privacy_backup:
+                report_cmd.append("--privacy")
+            stdin_payload = None
+            if fastboot_diag is not None:
+                if args.privacy_backup:
+                    report_cmd.append("--fastboot-stdin")
+                    stdin_payload = json.dumps(fastboot_diag)
+                else:
+                    fb_file = mode0_backup_dir / "fastboot-getvar-raw.json"
+                    fb_file.write_text(json.dumps(fastboot_diag, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    report_cmd += ["--fastboot-json", str(fb_file)]
+            rc = subprocess.run(report_cmd, input=stdin_payload, text=True).returncode
+            if rc != 0:
+                raise RuntimeError("Could not generate device-report.txt.")
+            step = "Finish and poweroff"
+            rc = subprocess.run([
+                python_path, str(bundle / "tools/finish_install.py"),
+                "--adb", adb_path, "--serial", serial, "--readonly",
+            ]).returncode
+            if rc != 0:
+                raise RuntimeError("Backup and report succeeded, but unmount/poweroff failed. Check RAM recovery before disconnecting power.")
+            if args.privacy_backup:
+                print(f"Sanitized privacy backup completed (NOT restorable; safe to share): {mode0_backup_dir}", flush=True)
+            else:
+                print(f"Full partition backup completed (keep this directory private!): {mode0_backup_dir}", flush=True)
+            print(f"Shareable diagnostics report (serial/MAC redacted): {mode0_backup_dir / 'device-report.txt'}", flush=True)
+            print("No data was written to the device. Poweroff was requested and RAM recovery disconnected USB.", flush=True)
+            return
         if board == "crumpet":
             run_checked(rec_cmd + ["test -x /sbin/crumpet-bootchain"],
                         "The bootchain helper is missing from RAM recovery. Start RAM recovery from the current ZIP")
@@ -760,7 +923,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             step = "Finish and poweroff"
             rc = subprocess.run([
                 python_path, str(bundle / "tools/finish_install.py"),
-                "--adb", adb_path, "--serial", serial,
+                "--adb", adb_path, "--serial", serial, "--readonly",
             ]).returncode
             if rc != 0:
                 raise RuntimeError("Bootchain patch succeeded, but unmount/poweroff failed. Check RAM recovery before disconnecting power.")

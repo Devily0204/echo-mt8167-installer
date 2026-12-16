@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import struct
 import time
 
@@ -54,6 +55,166 @@ def read_only_exchange(device, command):
     if not result["ascii"].startswith("OKAY"):
         raise RuntimeError(f"Fastboot rejected {command!r}: {result['ascii']!r}")
     return result["ascii"]
+
+
+DIAGNOSTIC_GETVARS = (
+    "product",
+    "lk_build_desc",
+    "unlock_status",
+    "max-download-size",
+    "version",
+    "version-bootloader",
+    "version-baseband",
+    "secure",
+    "hw-revision",
+    "serialno",
+    "current-slot",
+    "slot-count",
+    "partition-type:boot_a",
+    "partition-size:boot_a",
+    "partition-type:boot_b",
+    "partition-size:boot_b",
+)
+
+
+QUALIFIED_GETVAR_PREFIXES = frozenset({
+    "partition-type",
+    "partition-size",
+    "has-slot",
+    "slot-successful",
+    "slot-unbootable",
+    "slot-retry-count",
+    "is-logical",
+})
+
+
+def try_getvar(device, name, timeout_ms=1500):
+    """Read-only getvar query; returns value string, None on clean FAIL, or raises on timeout/desync."""
+    write_exact(device, f"getvar:{name}".encode("ascii"), f"getvar:{name}", timeout_ms=timeout_ms)
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        remaining = max(1, int((deadline - time.monotonic()) * 1000))
+        frame = bytes(device.read(EP_IN, 64, timeout=remaining))
+        text = frame.decode("ascii", "backslashreplace")
+        if text.startswith("INFO"):
+            continue
+        if text.startswith("OKAY"):
+            return text[4:]
+        if text.startswith("FAIL"):
+            return None
+    raise RuntimeError(f"Fastboot getvar:{name} timeout (no terminal OKAY/FAIL)")
+
+
+def _parse_getvar_info_line(line):
+    cleaned = line
+    if cleaned.startswith("(bootloader)"):
+        cleaned = cleaned[len("(bootloader)"):].strip()
+    if ":" not in cleaned:
+        return None, None
+    first, rest = cleaned.split(":", 1)
+    first_low = first.strip().lower()
+    if first_low in QUALIFIED_GETVAR_PREFIXES and ":" in rest:
+        sub, val = rest.split(":", 1)
+        sub_s = sub.strip()
+        if sub_s and not any(ch.isspace() for ch in sub_s):
+            return f"{first_low}:{sub_s.lower()}", val.strip()
+    return first_low, rest.strip()
+
+
+def getvar_all(device=None, timeout_ms=5000):
+    """Read-only Fastboot diagnostics (getvar:all + individual probes). Never raises on unknown LK."""
+    owned = device is None
+    if owned:
+        device = open_fastboot()
+    try:
+        info_lines = []
+        status = "TIMEOUT"
+        completed = False
+        write_exact(device, b"getvar:all", "getvar:all", timeout_ms=1500)
+        deadline = time.monotonic() + timeout_ms / 1000
+        for _ in range(512):
+            remaining = max(1, int((deadline - time.monotonic()) * 1000))
+            if time.monotonic() >= deadline:
+                break
+            try:
+                frame = bytes(device.read(EP_IN, 64, timeout=remaining))
+            except usb.core.USBTimeoutError:
+                break
+            text = frame.decode("ascii", "backslashreplace")
+            if text.startswith("INFO"):
+                info_lines.append(text[4:].strip())
+                continue
+            if text.startswith("OKAY"):
+                status = text
+                completed = True
+                break
+            if text.startswith("FAIL"):
+                status = text
+                completed = True
+                break
+
+        desynced = not completed
+        variables = {}
+        for line in info_lines:
+            key, val = _parse_getvar_info_line(line)
+            if key:
+                variables[key] = val
+
+        # Never issue further getvar probes if getvar:all did not terminate with
+        # OKAY/FAIL, otherwise leftover INFO frames would shift subsequent replies.
+        probed = {}
+        if not desynced:
+            for name in DIAGNOSTIC_GETVARS:
+                try:
+                    val = try_getvar(device, name, timeout_ms=1000)
+                except (RuntimeError, usb.core.USBError):
+                    desynced = True
+                    break
+                if val is not None:
+                    low_name = name.lower()
+                    probed[low_name] = val
+                    variables[low_name] = val
+
+        raw_product = probed.get("product") or variables.get("product") or ""
+        okay_product = "OKAY" + raw_product if raw_product else ""
+        lk_build = probed.get("lk_build_desc") or variables.get("lk_build_desc") or ""
+        unlock_status = probed.get("unlock_status") or variables.get("unlock_status") or ""
+
+        entry = SUPPORTED_PRODUCTS.get(okay_product)
+        board = None
+        expected_build = None
+        supported = False
+        reason = None
+        if desynced:
+            reason = f"Fastboot session desynchronized ({status})"
+        elif entry is None:
+            reason = f"Unsupported Fastboot product: {raw_product!r}"
+        else:
+            board, expected_build = entry
+            if lk_build != expected_build:
+                reason = f"Unsupported {board} LK build: {lk_build!r} (expected {expected_build!r})"
+            elif unlock_status != "false":
+                reason = f"Locked-device gate not satisfied: unlock_status={unlock_status!r} (expected 'false')"
+            else:
+                supported = True
+
+        return {
+            "getvar_all_status": status,
+            "desynced": desynced,
+            "getvar_all_lines": info_lines,
+            "probed": probed,
+            "vars": variables,
+            "product": raw_product,
+            "lk_build_desc": lk_build,
+            "unlock_status": unlock_status,
+            "board": board,
+            "expected_lk_build": expected_build,
+            "ram_recovery_supported": supported,
+            "unsupported_reason": reason,
+        }
+    finally:
+        if owned:
+            close_fastboot(device)
 
 
 def open_fastboot():
