@@ -1,6 +1,7 @@
 """Device firmware profile helpers."""
 import hashlib
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -157,27 +158,39 @@ def extract_oem_code_from_patched_tee1(tee1: bytes, expected_sha: str | None = N
     return oem
 
 
-def load_stock_pvt_dtb(sources=None) -> bytes:
+def load_stock_dtb(compatible: bytes = b"amzn,crumpet-pvt", sources=None, donor_dir=None) -> bytes:
     import firmware_dtb
 
-    candidates = list(sources) if sources is not None else [
-        ROOT / "crumpet-recovery.bin",
-        DEFAULT_DONOR_CACHE / "zImage-dtb",
-    ]
+    if compatible not in firmware_dtb.SUPPORTED_COMPATIBLES:
+        raise ValueError(f"Unsupported Crumpet board compatible: {compatible!r}")
+    stock_key, _ = firmware_dtb.SUPPORTED_COMPATIBLES[compatible]
+    if sources is not None:
+        candidates = list(sources)
+    else:
+        candidates = [ROOT / "crumpet-recovery.bin"]
+        if donor_dir is not None:
+            candidates.append(Path(donor_dir) / "zImage-dtb")
+        env_dir = os.environ.get("CRUMPET_DONOR_DIR")
+        if env_dir:
+            candidates.append(Path(env_dir) / "zImage-dtb")
+        candidates.append(DEFAULT_DONOR_CACHE / "zImage-dtb")
     for path in candidates:
         path = Path(path)
         if not path.is_file():
             continue
-        try:
-            dtb = firmware_dtb.select_dtb(path.read_bytes())
-        except AssertionError:
-            continue
-        if _sha(dtb) == DERIVED["stock_pvt.dtb"]:
-            return dtb
+        raw = path.read_bytes()
+        for dtb in firmware_dtb.iter_dtbs(raw, compatible=compatible):
+            if _sha(dtb) == DERIVED[stock_key]:
+                return dtb
     raise FileNotFoundError(
-        "Could not locate verified stock Crumpet PVT DTB in crumpet-recovery.bin or donor-cache/zImage-dtb. "
+        f"Could not locate verified stock {compatible.decode('ascii', 'replace')} DTB "
+        "in crumpet-recovery.bin or donor-cache/zImage-dtb. "
         "Run 'python tools/donor_ota.py --download --with-kernel' first."
     )
+
+
+def load_stock_pvt_dtb(sources=None) -> bytes:
+    return load_stock_dtb(b"amzn,crumpet-pvt", sources=sources)
 
 
 def assemble_arm(base, instructions, literals):

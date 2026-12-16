@@ -22,6 +22,7 @@ from firmware_profile import (
     build_block4_bootstrap,
     build_tee1_block0,
     extract_oem_code_from_boot0,
+    load_stock_dtb,
     load_stock_pvt_dtb,
     select_firmware_bridge,
     tee1_zero_block,
@@ -42,10 +43,36 @@ def idme_text(record):
     return value + b"\0"
 
 
+def _resolve_board_compatible(device_data) -> bytes:
+    explicit = device_data.get("board_compatible")
+    if explicit is not None:
+        if isinstance(explicit, str):
+            explicit = explicit.encode("ascii")
+        if explicit not in build_dtb.SUPPORTED_COMPATIBLES:
+            raise ValueError(f"unsupported factory board selector: {explicit!r}")
+    idme_selector = None
+    idme = device_data.get("idme")
+    if idme is not None:
+        records = idme_records(idme)
+        if "board_id" in records:
+            selectors = {k.encode("ascii"): v.encode("ascii") for k, v in STOCK_REF["lk_selectors"].items()}
+            idme_selector = selectors.get(records["board_id"]["value"])
+            if idme_selector not in build_dtb.SUPPORTED_COMPATIBLES:
+                raise ValueError("unsupported factory board selector")
+    if explicit is not None and idme_selector is not None and explicit != idme_selector:
+        raise ValueError("board_compatible disagrees with IDME board_id")
+    if explicit is not None:
+        return explicit
+    if idme_selector is not None:
+        return idme_selector
+    raise ValueError("missing factory board_id in device data")
+
+
 def firmware_dtb(boot, device_data=None):
     if device_data is None:
         raise ValueError("original device data is required")
-    reference = build_dtb.build_firmware_template(boot)
+    compatible = _resolve_board_compatible(device_data)
+    reference = build_dtb.build_firmware_template(boot, compatible=compatible)
     assert build_dtb.root_compatible(reference) == build_dtb.root_compatible(boot)
     idme = device_data["idme"]
     records = idme_records(idme)
@@ -159,28 +186,31 @@ def firmware_dtb(boot, device_data=None):
 
 
 def inputs(device_data=None, *, donor_preloader=None, oem_code=None, stock_pvt_dtb=None,
-           tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
+           donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
     if device_data is None or device_data.get("meid") is None:
         raise ValueError("original MEID source remains unqualified; a dummy MEID requires explicit opt-in")
     oem = oem_code if oem_code is not None else device_data.get("oem_code")
     if oem is None:
         raise ValueError("OEM preloader code from this unit's Boot0 (or patched TEE1) is required")
     if donor_preloader is None:
-        donor_preloader, _ = donor_ota.load_donor_pair()
+        donor_preloader, _ = donor_ota.load_donor_pair(donor_dir=donor_dir)
+    compatible = _resolve_board_compatible(device_data)
     if stock_pvt_dtb is None:
-        stock_pvt_dtb = load_stock_pvt_dtb()
+        stock_pvt_dtb = load_stock_dtb(compatible, donor_dir=donor_dir)
     bridge = select_firmware_bridge(tee2_atf_size)
     meid = device_data["meid"]
     dtb, initrd_end = firmware_dtb(stock_pvt_dtb, device_data)
     return dict(dtb=dtb, initrd_end_offset=initrd_end, bridge=bytes(bridge),
                 oem=oem, meid=meid, donor=donor_preloader,
-                atf_size=tee2_atf_size, tee_size=tee2_tee_size)
+                atf_size=tee2_atf_size, tee_size=tee2_tee_size,
+                board_compatible=compatible)
 
 
 def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_code=None, stock_pvt_dtb=None,
-          tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
+          donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
     config = inputs(device_data, donor_preloader=donor_preloader, oem_code=oem_code,
-                    stock_pvt_dtb=stock_pvt_dtb, tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size)
+                    stock_pvt_dtb=stock_pvt_dtb, donor_dir=donor_dir,
+                    tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size)
     if fastboot_args is not None:
         config["fastboot_args"] = fastboot_args
     stage = slot_loader.build(firmware=config, uart=True)
@@ -238,6 +268,7 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
                     dtb_bytes=len(config["dtb"]), dtb_package_end=hex(0x2400 + len(config["dtb"])),
                     bridge_sha256=sha(config["bridge"]), oem_code_sha256=sha(config["oem"]),
                     dtb_sha256=sha(config["dtb"]), dtb_destination="0x4e000000",
+                    board_compatible=config["board_compatible"].decode("ascii"),
                     firmware_entry="0x40c005e0", firmware_failure="halt; UART F; no kernel fallback",
                     uart_markers=True, bootstrap_markers="C entered; R read; D read returned; V hash verified",
                     meid_source=device_data.get("meid_source", "explicit supplied ID"),
@@ -269,15 +300,15 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
 
 def write_candidate(output, device_data=None, tee1=None, fastboot_args=None, *,
                     donor_preloader=None, donor_atf=None, oem_code=None, stock_pvt_dtb=None,
-                    tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
+                    donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
     if donor_preloader is None or donor_atf is None:
-        loaded_pl, loaded_atf = donor_ota.load_donor_pair()
+        loaded_pl, loaded_atf = donor_ota.load_donor_pair(donor_dir=donor_dir)
         donor_preloader = loaded_pl if donor_preloader is None else donor_preloader
         donor_atf = loaded_atf if donor_atf is None else donor_atf
     block, stage, config, manifest = build(
         device_data, fastboot_args,
         donor_preloader=donor_preloader, oem_code=oem_code, stock_pvt_dtb=stock_pvt_dtb,
-        tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size,
+        donor_dir=donor_dir, tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size,
     )
     manifest["tee2_atf_size"] = hex(tee2_atf_size)
     manifest["tee2_tee_size"] = hex(tee2_tee_size)

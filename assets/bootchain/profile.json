@@ -10,6 +10,8 @@
     "tee1_zero_block": "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90",
     "stock_pvt.dtb": "d83ae5489b7a3bb6b7d1a86dd45192cc2656aed47cb06caf9dae8988f98da766",
     "firmware_template.dtb": "c986c803991cf46e8be9f253a4e6c1c1e75cbf2504506a152e369f921676bef2",
+    "stock_mp_prq.dtb": "83558e5dc3b48320aadd939b3f6430aeed726996f1f4c08d4acc8e26d0261582",
+    "firmware_template_mp_prq.dtb": "eff84524aa5c2923e722dbe5bd2d2ab95f3a27a34fa0d0eb1bab1f87159a26e0",
     "oem_code.bin": "c9c9da590777086f95c12ef7471dfc333bd1b6f5c5e7cf512223394e91327cc7"
   },
   "stock_reference": {
