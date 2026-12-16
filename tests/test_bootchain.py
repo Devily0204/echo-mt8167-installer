@@ -149,6 +149,40 @@ class BootchainChecks(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "unsupported rollback profile"):
                             data.validate_device_data(b"capture", bytes(0x200000))
 
+    def test_device_validation_accepts_mp_prq_board_selector(self):
+        # mp-prq (board_id selector 0180001500020021) is a PCB/board revision, not a
+        # firmware difference: verified against a real mp-prq unit's NAND backup, its
+        # Boot0/TEE1/TEE2 firmware hashes are byte-identical to the already-qualified
+        # pvt/ns6571 profile (see is_stock_bootchain()/match_tee2_profile() in
+        # test_bootchain.py's other cases, and the PR description for the hash proof).
+        import device_data as data
+        words = [0] * 101
+        words[0], words[7] = 100, 0x46
+        words[54], words[55] = 1, 0
+        devinfo = struct.pack("<101I", *words)
+        for board_id, accepted in (
+            (b"0180001400020018", True),   # amzn,crumpet-pvt
+            (b"0180001500020021", True),   # amzn,crumpet-mp-prq
+            (b"0180001300020018", False),  # amzn,crumpet-dvt (unverified; still rejected)
+        ):
+            records = {
+                "serial": dict(value=b"TESTDEVICE000001", permissions=0o444, exported=True),
+                "board_id": dict(value=board_id, permissions=0o444, exported=True),
+            }
+            nodes = {"/idme/" + name: {"value": record["value"],
+                                      "permission": struct.pack(">I", record["permissions"])}
+                     for name, record in records.items()}
+            with self.subTest(board_id=board_id):
+                with patch.object(data, "parse_capture", return_value=(devinfo, b"fdt")), \
+                        patch.object(data, "idme_records", return_value=records), \
+                        patch.object(data.fastboot, "fdt_properties", return_value=nodes):
+                    if accepted:
+                        result = data.validate_device_data(b"capture", bytes(0x200000))
+                        self.assertEqual(result["devinfo"], devinfo)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unsupported factory board selector"):
+                            data.validate_device_data(b"capture", bytes(0x200000))
+
     def test_ensure_preserves_gpt_and_untouched_tee1_blocks(self):
         import firmware_profile
         boot0 = bytearray(make_synthetic_boot0())

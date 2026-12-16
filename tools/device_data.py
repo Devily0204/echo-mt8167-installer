@@ -214,7 +214,12 @@ def validate_device_data(capture, idme):
     if len(serial) != 16 or not serial.isalnum():
         raise ValueError("invalid factory serial")
     selectors = {k.encode("ascii"): v.encode("ascii") for k, v in STOCK_REF["lk_selectors"].items()}
-    if selectors.get(records["board_id"]["value"]) != b"amzn,crumpet-pvt":
+    # mp-prq is a PCB/board revision, not a firmware difference: verified against a real
+    # mp-prq unit's NAND backup, its Boot0 tail, OEM preloader code, all pinned TEE1 blocks,
+    # and TEE2 ATF+TEE containers are byte-identical to the existing qualified ns6571/pvt
+    # profile (is_stock_bootchain()/match_tee2_profile() both pass unmodified against it).
+    # Other board_id selectors (dvt, evt, evt1, hvt) remain unverified and are not added here.
+    if selectors.get(records["board_id"]["value"]) not in (b"amzn,crumpet-pvt", b"amzn,crumpet-mp-prq"):
         raise ValueError("unsupported factory board selector")
     words = struct.unpack("<101I", devinfo)
     if (words[54], words[55]) != (1, 0):
