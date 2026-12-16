@@ -58,7 +58,7 @@ def validate_boot_layout(image, extra=None):
             raise ValueError("GPT partition overlaps required range: " + name)
 
 
-def match_tee2_profile(tee2):
+def match_tee2_profiles(tee2):
     from firmware_profile import STOCK_REF, get_stock_profiles
     expected_size = STOCK_REF["tee2_size"]
     if len(tee2) != expected_size:
@@ -109,6 +109,7 @@ def match_tee2_profile(tee2):
             f"(firmware era mismatch; update Stock Fire OS to NS6561+ via Amazon OTA "
             f"before installing; refusing bootchain writes)"
         )
+    matched = []
     for prof in atf_matches:
         if prof["tee2_tee_sha256"] == actual_tee_sha:
             report = {
@@ -120,11 +121,64 @@ def match_tee2_profile(tee2):
                 "tee2_atf_sha256": prof["tee2_atf_sha256"],
                 "tee2_tee_sha256": prof["tee2_tee_sha256"],
             }
-            return prof, report
+            matched.append((prof, report))
+    if matched:
+        return matched
     raise ValueError(
         f"unsupported TEE2 tee container hash {actual_tee_sha} "
         f"(expected {atf_matches[0]['tee2_tee_sha256']}; refusing bootchain writes)"
     )
+
+
+def match_tee2_profile(tee2):
+    return match_tee2_profiles(tee2)[0]
+
+
+def select_stock_profile(current, tee1, tee2, donor=None, *, allow_patched=False):
+    """Select the unique qualified stock profile matching TEE2, Boot0, and TEE1.
+
+    Multiple qualified profiles can share the same TEE2 image (for example NS6565
+    pairs the NS6566/NS6571 preloader with the NS6561 TEE1/TEE2). Disambiguate
+    strictly against Boot0 and TEE1 (stock, or already-patched under --ensure).
+    """
+    from firmware_profile import get_stock_profiles
+    candidates = match_tee2_profiles(tee2)
+    validate_boot_layout(current)
+    stock_matches = [
+        (prof, rep) for prof, rep in candidates
+        if is_stock_bootchain(current, tee1, profile=prof)
+    ]
+    if len(stock_matches) == 1:
+        return stock_matches[0]
+    if len(stock_matches) > 1:
+        names = "/".join(p["name"] for p, _ in stock_matches)
+        raise ValueError(f"ambiguous stock bootchain profile match ({names}); refusing writes")
+
+    if allow_patched:
+        patched_matches = []
+        for prof, rep in candidates:
+            try:
+                device_preloader(current, tee1, donor=donor, allow_patched=True, profile=prof)
+                extract_oem_code(current, tee1, allow_patched=True, profile=prof)
+            except ValueError:
+                continue
+            patched_matches.append((prof, rep))
+        if len(patched_matches) == 1:
+            return patched_matches[0]
+        if len(patched_matches) > 1:
+            names = "/".join(p["name"] for p, _ in patched_matches)
+            raise ValueError(f"ambiguous patched bootchain profile match ({names}); refusing writes")
+
+    tee2_names = "/".join(p["name"] for p, _ in candidates)
+    tail_sha = sha(current[0x8000:])
+    pl_names = [p["name"] for p in get_stock_profiles() if p["boot0_tail_sha256"] == tail_sha]
+    if pl_names:
+        raise ValueError(
+            f"installation requires the qualified stock preloader and TEE1 "
+            f"(TEE2 matches {tee2_names}, preloader matches {'/'.join(pl_names)}, "
+            f"but this combination or TEE1 state is not qualified)"
+        )
+    raise ValueError("installation requires the qualified stock preloader and TEE1")
 
 
 def validate_tee2(tee2):
@@ -273,8 +327,11 @@ def install(args):
             raise ValueError("short NAND backup")
         (work / f"original-{name}.bin").write_bytes(image)
         backups[name] = image
-    stock_profile, tee2_report = match_tee2_profile(backups["tee2"])
     ensure = bool(getattr(args, "ensure", False))
+    stock_profile, tee2_report = select_stock_profile(
+        backups["brhgptpl_0"], backups["tee1"], backups["tee2"],
+        donor=donor_preloader, allow_patched=ensure,
+    )
     stock = is_stock_bootchain(backups["brhgptpl_0"], backups["tee1"], profile=stock_profile)
     preloader = device_preloader(backups["brhgptpl_0"], backups["tee1"],
                                  donor=donor_preloader, allow_patched=ensure, profile=stock_profile)
