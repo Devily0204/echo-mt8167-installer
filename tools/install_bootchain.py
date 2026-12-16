@@ -287,12 +287,14 @@ def install(args):
         manifest = write_candidate(
             work / "firmware", data, tee1=backups["tee1"], fastboot_args=fastboot_args,
             donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
+            donor_dir=getattr(args, "donor_dir", None),
             tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
         )
     else:
         manifest = write_candidate(
             work / "firmware", data, tee1=backups["tee1"],
             donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
+            donor_dir=getattr(args, "donor_dir", None),
             tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
         )
     new_tee1 = (work / "firmware/tee1_firmware_candidate.bin").read_bytes()

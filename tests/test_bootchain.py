@@ -149,6 +149,119 @@ class BootchainChecks(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "unsupported rollback profile"):
                             data.validate_device_data(b"capture", bytes(0x200000))
 
+    def test_device_validation_accepts_mp_prq_board_selector(self):
+        import device_data as data
+        words = [0] * 101
+        words[0], words[7] = 100, 0x46
+        words[54], words[55] = 1, 0
+        devinfo = struct.pack("<101I", *words)
+        for board_id, root_compat, expected in (
+            (b"0180001400020018", b"amzn,crumpet-pvt\0amzn,crumpet\0", b"amzn,crumpet-pvt"),
+            (b"0180001400020018", b"amzn,croissant-pvt\0amzn,croissant\0", b"amzn,crumpet-pvt"),
+            (b"0180001500020021", b"amzn,crumpet-mp-prq\0amzn,crumpet\0", b"amzn,crumpet-mp-prq"),
+            (b"0180001500020021", b"amzn,croissant-pvt\0amzn,croissant\0", b"amzn,crumpet-mp-prq"),
+            (b"0180001300020018", b"amzn,crumpet-dvt\0amzn,crumpet\0", None),
+        ):
+            records = {
+                "serial": dict(value=b"TESTDEVICE000001", permissions=0o444, exported=True),
+                "board_id": dict(value=board_id, permissions=0o444, exported=True),
+            }
+            nodes = {"/idme/" + name: {"value": record["value"],
+                                      "permission": struct.pack(">I", record["permissions"])}
+                     for name, record in records.items()}
+            nodes["/"] = {"compatible": root_compat}
+            with self.subTest(board_id=board_id, root_compat=root_compat):
+                with patch.object(data, "parse_capture", return_value=(devinfo, b"fdt")), \
+                        patch.object(data, "idme_records", return_value=records), \
+                        patch.object(data.fastboot, "fdt_properties", return_value=nodes):
+                    if expected is not None:
+                        result = data.validate_device_data(b"capture", bytes(0x200000))
+                        self.assertEqual(result["devinfo"], devinfo)
+                        self.assertEqual(result["board_compatible"], expected)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unsupported factory board selector"):
+                            data.validate_device_data(b"capture", bytes(0x200000))
+
+        mismatched = {
+            "/": {"compatible": b"amzn,croissant-pvt\0amzn,croissant\0"},
+            "/idme/serial": {"value": b"TESTDEVICE000001", "permission": struct.pack(">I", 0o444)},
+            "/idme/board_id": {"value": b"0180001400020018", "permission": struct.pack(">I", 0o444)},
+        }
+        mp_records = {
+            "serial": dict(value=b"TESTDEVICE000001", permissions=0o444, exported=True),
+            "board_id": dict(value=b"0180001500020021", permissions=0o444, exported=True),
+        }
+        with patch.object(data, "parse_capture", return_value=(devinfo, b"fdt")), \
+                patch.object(data, "idme_records", return_value=mp_records), \
+                patch.object(data.fastboot, "fdt_properties", return_value=mismatched):
+            with self.assertRaisesRegex(ValueError, "Stock-LK/MTD IDME disagreement"):
+                data.validate_device_data(b"capture", bytes(0x200000))
+
+    def test_board_compatible_dtb_selection_and_mismatch_guards(self):
+        import build_bootchain as build
+        import firmware_dtb
+        import firmware_profile
+
+        def fake_fdt(compat: bytes) -> bytes:
+            strings = b"compatible\0"
+            val = compat + b"\0amzn,crumpet\0"
+            pad = (len(val) + 3) & ~3
+            body = (
+                struct.pack(">II", 1, 0)
+                + struct.pack(">III", 3, len(val), 0)
+                + val.ljust(pad, b"\0")
+                + struct.pack(">II", 2, 9)
+            )
+            off_rsv = 40
+            off_struct = off_rsv + 16
+            off_strings = off_struct + len(body)
+            total = off_strings + len(strings)
+            hdr = struct.pack(">10I", 0xD00DFEED, total, off_struct, off_strings, off_rsv, 17, 16, 0, len(strings), len(body))
+            return hdr + bytes(16) + body + strings
+
+        pvt_fdt = fake_fdt(b"amzn,crumpet-pvt")
+        mp_fdt = fake_fdt(b"amzn,crumpet-mp-prq")
+        combined = b"pad" + pvt_fdt + b"mid" + mp_fdt + b"tail"
+        self.assertEqual(firmware_dtb.select_dtb(combined, b"amzn,crumpet-pvt"), pvt_fdt)
+        self.assertEqual(firmware_dtb.select_dtb(combined, b"amzn,crumpet-mp-prq"), mp_fdt)
+        with self.assertRaisesRegex(ValueError, "unsupported target compatible"):
+            firmware_dtb.select_dtb(combined, b"amzn,crumpet-dvt")
+        with self.assertRaisesRegex(ValueError, "compatible mismatch"):
+            firmware_dtb.build_firmware_template(pvt_fdt, compatible=b"amzn,crumpet-mp-prq")
+
+        def make_idme(entries: dict[str, bytes]) -> bytes:
+            buf = bytearray(b"beefdeed2.1\x00" + struct.pack("<I", len(entries)))
+            for name, val in entries.items():
+                buf += name.encode("ascii").ljust(16, b"\0") + struct.pack("<III", len(val), 1, 0o444) + val
+            return bytes(buf).ljust(0x40000, b"\xff")
+
+        mp_idme = make_idme({"board_id": b"0180001500020021", "serial": b"TESTDEVICE000001"})
+        self.assertEqual(build._resolve_board_compatible({"idme": mp_idme}), b"amzn,crumpet-mp-prq")
+        with self.assertRaisesRegex(ValueError, "missing factory board_id"):
+            build._resolve_board_compatible({})
+        with self.assertRaisesRegex(ValueError, "disagrees with IDME board_id"):
+            build._resolve_board_compatible({"board_compatible": b"amzn,crumpet-pvt", "idme": mp_idme})
+
+        loaded = []
+        with patch.object(build, "load_stock_dtb", side_effect=lambda c, donor_dir=None: loaded.append((c, donor_dir)) or mp_fdt), \
+                patch.object(build, "firmware_dtb", return_value=(b"built-dtb", 128)):
+            cfg = build.inputs(
+                {"meid": b"EchoMuseDummyID1", "oem_code": b"oem", "idme": mp_idme, "board_compatible": b"amzn,crumpet-mp-prq"},
+                donor_preloader=b"donor",
+                donor_dir=Path("/tmp/ext-donor"),
+            )
+        self.assertEqual(loaded, [(b"amzn,crumpet-mp-prq", Path("/tmp/ext-donor"))])
+        self.assertEqual(cfg["board_compatible"], b"amzn,crumpet-mp-prq")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = Path(tmp)
+            (ext_dir / "zImage-dtb").write_bytes(combined)
+            with patch.dict(firmware_profile.DERIVED, {"stock_mp_prq.dtb": hashlib.sha256(mp_fdt).hexdigest()}):
+                self.assertEqual(
+                    firmware_profile.load_stock_dtb(b"amzn,crumpet-mp-prq", donor_dir=ext_dir),
+                    mp_fdt,
+                )
+
     def test_ensure_preserves_gpt_and_untouched_tee1_blocks(self):
         import firmware_profile
         boot0 = bytearray(make_synthetic_boot0())
@@ -460,16 +573,22 @@ class BootchainChecks(unittest.TestCase):
         self.assertEqual(len(tee1_zero_block()), BLOCK)
 
     def test_synthesized_template_has_no_factory_identity_and_matches_pinned_hash(self):
+        from firmware_profile import load_stock_dtb
         try:
             stock_pvt = load_stock_pvt_dtb()
         except FileNotFoundError:
             self.skipTest("stock zImage-dtb not cached locally (run donor_ota.py --download --with-kernel)")
-        template = build_firmware_template(stock_pvt)
-        self.assertEqual(hashlib.sha256(template).hexdigest(), DERIVED["firmware_template.dtb"])
-        nodes = fdt_properties(template)
-        self.assertFalse(any(p.startswith("/idme/") for p in nodes))
-        self.assertNotIn("atag,devinfo", nodes["/chosen"])
-        self.assertEqual(nodes, fdt_properties(serialize_fdt(template, nodes)))
+        for compat, key in (
+            (b"amzn,crumpet-pvt", "firmware_template.dtb"),
+            (b"amzn,crumpet-mp-prq", "firmware_template_mp_prq.dtb"),
+        ):
+            stock = stock_pvt if compat == b"amzn,crumpet-pvt" else load_stock_dtb(compat)
+            template = build_firmware_template(stock, compatible=compat)
+            self.assertEqual(hashlib.sha256(template).hexdigest(), DERIVED[key])
+            nodes = fdt_properties(template)
+            self.assertFalse(any(p.startswith("/idme/") for p in nodes))
+            self.assertNotIn("atag,devinfo", nodes["/chosen"])
+            self.assertEqual(nodes, fdt_properties(serialize_fdt(template, nodes)))
 
     def test_preloader_preserves_unit_gpt(self):
         import firmware_profile

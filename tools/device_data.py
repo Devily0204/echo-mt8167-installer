@@ -214,22 +214,31 @@ def validate_device_data(capture, idme):
     if len(serial) != 16 or not serial.isalnum():
         raise ValueError("invalid factory serial")
     selectors = {k.encode("ascii"): v.encode("ascii") for k, v in STOCK_REF["lk_selectors"].items()}
-    if selectors.get(records["board_id"]["value"]) != b"amzn,crumpet-pvt":
+    if "board_id" not in records or not records["board_id"].get("exported"):
+        raise ValueError("missing exported factory board_id")
+    selector = selectors.get(records["board_id"]["value"])
+    if selector not in (b"amzn,crumpet-pvt", b"amzn,crumpet-mp-prq"):
         raise ValueError("unsupported factory board selector")
     words = struct.unpack("<101I", devinfo)
     if (words[54], words[55]) != (1, 0):
         raise ValueError("unsupported rollback profile; no writes allowed")
+    fdt_props = fastboot.fdt_properties(fdt)
     matched = 0
-    for path, props in fastboot.fdt_properties(fdt).items():
+    board_id_matched = False
+    for path, props in fdt_props.items():
         if path.startswith("/idme/") and "value" in props:
-            record = records[path.split("/")[2]]
+            name = path.split("/")[2]
+            record = records[name]
             if (props["value"].rstrip(b"\0") != record["value"].rstrip(b"\0")
                     or props["permission"] != struct.pack(">I", record["permissions"])):
                 raise ValueError("Stock-LK/MTD IDME disagreement")
+            if name == "board_id":
+                board_id_matched = True
             matched += 1
-    if matched != sum(bool(r["exported"]) for r in records.values()):
+    if not board_id_matched or matched != sum(bool(r["exported"]) for r in records.values()):
         raise ValueError("incomplete original LK IDME export")
-    return dict(meid=None, devinfo=devinfo, reference_fdt=fdt, idme=idme, serial=serial)
+    return dict(meid=None, devinfo=devinfo, reference_fdt=fdt, idme=idme,
+                serial=serial, board_compatible=selector)
 
 
 def load_device_data(folder):

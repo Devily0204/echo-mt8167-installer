@@ -8,6 +8,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BOOT = Path("boot.img")
 TARGET_COMPATIBLE = b"amzn,crumpet-pvt"
+SUPPORTED_COMPATIBLES = {
+    b"amzn,crumpet-pvt": ("stock_pvt.dtb", "firmware_template.dtb"),
+    b"amzn,crumpet-mp-prq": ("stock_mp_prq.dtb", "firmware_template_mp_prq.dtb"),
+}
 
 CMDLINE = (
     "console=tty0 console=ttyMT0,921600n1 earlycon=uart8250,mmio32,0x11005000 "
@@ -173,22 +177,54 @@ def root_compatible(blob: bytes) -> list[bytes]:
     return []
 
 
-def select_dtb(boot: bytes) -> bytes:
-    for off in [i for i in range(len(boot)) if boot.startswith(b"\xd0\x0d\xfe\xed", i)]:
+def iter_dtbs(boot: bytes, compatible: bytes = TARGET_COMPATIBLE):
+    if compatible not in SUPPORTED_COMPATIBLES:
+        raise ValueError(f"unsupported target compatible: {compatible!r}")
+    pos = 0
+    while True:
+        off = boot.find(b"\xd0\x0d\xfe\xed", pos)
+        if off < 0:
+            break
+        pos = off + 4
+        if off + 8 > len(boot):
+            break
         total = struct.unpack_from(">I", boot, off + 4)[0]
+        if total < 40 or off + total > len(boot):
+            continue
         blob = boot[off:off + total]
-        if TARGET_COMPATIBLE in root_compatible(blob):
-            return blob
-    raise AssertionError("no crumpet-pvt DTB in boot image")
+        try:
+            compat = root_compatible(blob)
+        except (AssertionError, struct.error, IndexError):
+            continue
+        if compatible in compat:
+            yield blob
 
 
-def build_firmware_template(stock_pvt_dtb: bytes) -> bytes:
+def select_dtb(boot: bytes, compatible: bytes = TARGET_COMPATIBLE) -> bytes:
+    for blob in iter_dtbs(boot, compatible=compatible):
+        return blob
+    raise AssertionError(f"no {compatible.decode('ascii', 'replace')} DTB in boot image")
+
+
+def build_firmware_template(stock_dtb: bytes, compatible: bytes | None = None) -> bytes:
     import hashlib
     from build_echo_fastboot import fdt_properties
     from firmware_formats import serialize_fdt
     from firmware_profile import DERIVED
 
-    nodes = fdt_properties(stock_pvt_dtb)
+    compat_list = root_compatible(stock_dtb)
+    if compatible is None:
+        matches = [c for c in SUPPORTED_COMPATIBLES if c in compat_list]
+        if len(matches) != 1:
+            raise ValueError(f"unsupported stock DTB compatible: {compat_list!r}")
+        compatible = matches[0]
+    elif compatible not in SUPPORTED_COMPATIBLES:
+        raise ValueError(f"unsupported target compatible: {compatible!r}")
+    elif compatible not in compat_list:
+        raise ValueError(f"stock DTB compatible mismatch: expected {compatible!r}, got {compat_list!r}")
+
+    _, template_key = SUPPORTED_COMPATIBLES[compatible]
+    nodes = fdt_properties(stock_dtb)
     nodes["/chosen"]["bootargs"] = b"\x00"
     nodes["/chosen"]["linux,initrd-start"] = struct.pack(">I", 0x45000000)
     nodes["/chosen"]["linux,initrd-end"] = struct.pack(">I", 0x4670CFFC)
@@ -198,7 +234,7 @@ def build_firmware_template(stock_pvt_dtb: bytes) -> bytes:
     nodes["/memory@00000000"]["tee_reserved_mem"] = struct.pack("<2Q", 0x4F7C0000, 0x00040000)
     nodes["/timer"]["interrupts"] = nodes["/timer"]["interrupts"][:24]
     nodes["/idme"] = {}
-    template = bytearray(serialize_fdt(stock_pvt_dtb, nodes))
+    template = bytearray(serialize_fdt(stock_dtb, nodes))
     reservations = [
         (0x40000000, 0x8000),
         (0x40C0F000, 0x1000),
@@ -212,8 +248,8 @@ def build_firmware_template(stock_pvt_dtb: bytes) -> bytes:
     struct.pack_into(">I", template, 8, off_struct + len(extra))
     struct.pack_into(">I", template, 12, off_strings + len(extra))
     result = bytes(template)
-    if hashlib.sha256(result).hexdigest() != DERIVED["firmware_template.dtb"]:
-        raise ValueError("synthesized firmware_template.dtb hash mismatch")
+    if hashlib.sha256(result).hexdigest() != DERIVED[template_key]:
+        raise ValueError(f"synthesized {template_key} hash mismatch")
     return result
 
 def main() -> int:
