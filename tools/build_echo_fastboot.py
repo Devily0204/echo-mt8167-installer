@@ -215,7 +215,8 @@ def patch_bootargs(fdt, cmdline):
     return out
 
 
-def boot_cmdline(slot, ramdisk_size):
+def boot_cmdline(slot, ramdisk_size, readonly=False):
+    extra = " echo.readonly=1" if readonly else ""
     return (
         "console=ttyMT0,921600n1 earlycon=uart8250,mmio32,0x11005000 "
         f"initrd={RAMDISK_ADDR:#x},{ramdisk_size:#x} "
@@ -224,7 +225,7 @@ def boot_cmdline(slot, ramdisk_size):
         "initcall_blacklist=mtk_wdt_driver_init "
         "initcall_blacklist=virtual_sensor_thermal_init "
         "initcall_blacklist=mt8167_cpufreq_driver_init "
-        "initcall_blacklist=mtk_cpufreq_init loglevel=8 root=/dev/ram rdinit=/init"
+        f"initcall_blacklist=mtk_cpufreq_init loglevel=8 root=/dev/ram rdinit=/init{extra}"
     ).encode("ascii") + b"\0"
 
 
@@ -269,7 +270,7 @@ def mtk_header(kernel):
     return bytes(header)
 
 
-def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=False, lk_loader=False, board="crumpet"):
+def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=False, lk_loader=False, board="crumpet", readonly=False):
     if board not in ("crumpet", "doebrite"):
         raise ValueError(f"Unsupported board: {board!r}")
     kernel_actual = len(kernel)
@@ -281,7 +282,7 @@ def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=Fals
     dummy = minimal_ramdisk()
     require(dummy_off + len(dummy) <= STAGE_OFF, "Kernel and dummy ramdisk overlap stage area")
     require(RAMDISK_OFF + len(ramdisk) <= MAX_DOWNLOAD, "Bundle exceeds LK download limit")
-    cmdline = boot_cmdline(slot, len(ramdisk))
+    cmdline = boot_cmdline(slot, len(ramdisk), readonly=readonly)
     require(len(cmdline) <= 512, "Boot command line too long")
     fdt = patch_bootargs(fdt, cmdline)
     size = (max(FDT_OFF + len(fdt), dummy_off + len(dummy), RAMDISK_OFF + len(ramdisk)) + 0xFFF) & ~0xFFF
@@ -347,6 +348,7 @@ def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=Fals
         "telemetry": [], "persistent_operations": [],
         "custom_stage": "lk-loader" if lk_loader else stage,
         "stage_canary": canary, "mmu_off": mmu_off, "lk_loader": lk_loader,
+        "readonly": bool(readonly),
         "tags_address": hex(TAG_ADDR),
     }
     if stage_hash:
@@ -372,6 +374,7 @@ def main(argv=None):
     parser.add_argument("--lk-loader", action="store_true", help="Use the project-owned full LK loader stage (DPC worker, loader prolog/initializer/DTB hooks) instead of a direct zImage jump")
     parser.add_argument("--parts-dir", type=Path, help="Export final ramdisk.bin, fdt.dtb and dummy-initramfs.gz")
     parser.add_argument("--fsync-fix", action="store_true", help="Patch an older crumpet-mtd build")
+    parser.add_argument("--readonly", action="store_true", help="Boot RAM recovery in read-only mode (no UBI attach)")
     args = parser.parse_args(argv)
     try:
         if args.recovery_kernel:
@@ -390,7 +393,7 @@ def main(argv=None):
             raise ValueError("Provide --ramdisk <initramfs.cpio.gz> (or legacy --recovery <recovery.img>)")
         if args.fsync_fix:
             ramdisk = patch_fsync(ramdisk)
-        result, manifest = build(kernel, fdt, ramdisk, args.slot, stage=args.stage, canary=args.canary, mmu_off=args.mmu_off, lk_loader=args.lk_loader, board=args.board)
+        result, manifest = build(kernel, fdt, ramdisk, args.slot, stage=args.stage, canary=args.canary, mmu_off=args.mmu_off, lk_loader=args.lk_loader, board=args.board, readonly=args.readonly)
         manifest["fdt_source"] = f"kernel-zImage appended {args.board} PVT at {fdt_offset:#x}"
         manifest["sources"] = {
             "recovery": str(args.recovery.resolve()) if args.recovery else None,

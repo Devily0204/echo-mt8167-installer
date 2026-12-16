@@ -91,7 +91,7 @@ def build_initramfs(
     bin_dir: Path,
     output: Path,
     *,
-    busybox_path: Path = BUSYBOX_ASSET,
+    busybox_path: Path | None = None,
     initramfs_src: Path = INITRAMFS_SRC,
     allow_missing_adbd: bool = False,
 ) -> dict:
@@ -117,6 +117,17 @@ def build_initramfs(
         add_dir(d, 0o1777 if d == "tmp" else 0o755)
 
     # BusyBox static ARM binary (GPLv2) + essential sh symlinks
+    if busybox_path is None:
+        candidate = bin_dir / "busybox"
+        if candidate.is_file():
+            busybox_path = candidate
+        elif BUSYBOX_ASSET.is_file():
+            busybox_path = BUSYBOX_ASSET
+        else:
+            raise FileNotFoundError(
+                f"Missing BusyBox ARM binary in {candidate} (or {BUSYBOX_ASSET}). "
+                "Run recovery/build_binaries.sh on Linux/CI first."
+            )
     busybox = _verify_elf(busybox_path)
     add_file("sbin/busybox", busybox, 0o755)
     add_symlink("sbin/sh", "busybox")
@@ -175,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path, help="Directory with compiled ARM ELF binaries (crumpet-*, adbd)")
     parser.add_argument("--output", required=True, type=Path, help="Output .cpio.gz path")
-    parser.add_argument("--busybox", type=Path, default=BUSYBOX_ASSET)
+    parser.add_argument("--busybox", type=Path, default=None, help="Path to static ARM busybox binary (default: <bin-dir>/busybox)")
     parser.add_argument("--manifest", type=Path, help="Optional JSON manifest output path")
     args = parser.parse_args(argv)
     manifest = build_initramfs(args.bin_dir, args.output, busybox_path=args.busybox)

@@ -50,11 +50,13 @@ for link in /sys/class/mtd/mtd[0-9]*; do
     fi
 done
 
-# Detect slot_suffix and device model from /proc/cmdline and device-tree.
+# Detect slot_suffix, readonly flag, and device model from /proc/cmdline and device-tree.
 slot_suffix="_b"
+readonly_mode="0"
 for tok in $(cat /proc/cmdline 2>/dev/null); do
     case "$tok" in
         androidboot.slot_suffix=*) slot_suffix=${tok#androidboot.slot_suffix=} ;;
+        echo.readonly=1) readonly_mode="1" ;;
     esac
 done
 
@@ -77,19 +79,39 @@ ro.hardware=mt8167
 ro.serialno=0123456789ABCDEF
 ro.boot.slot_suffix=${slot_suffix}
 ro.echo.recovery=mini-1
+ro.echo.readonly=${readonly_mode}
 ro.adb.secure=0
 service.adb.root=1
 EOF
 
-# Attach UBI containers and create /dev/crumpet/* symlinks (non-fatal if NAND is blank).
-if [ -x /sbin/crumpet-storage.sh ]; then
-    /sbin/sh /sbin/crumpet-storage.sh --init || true
+if [ "$readonly_mode" = "1" ]; then
+    # Read-only Mode 0: never attach writable UBI containers. Create read-only
+    # MTD symlinks in RAM only so backup/diagnostics perform zero NAND writes.
+    mkdir -p /dev/crumpet/mtd
+    if [ -r /proc/mtd ]; then
+        while read -r device size erase name; do
+            index=${device#mtd}; index=${index%:}
+            case "$name" in
+                '"boot_a"'|'"boot_b"'|'"misc"')
+                    label=${name#\"}; label=${label%\"}
+                    if [ -c "/dev/mtd/mtd${index}" ]; then
+                        ln -sf "/dev/mtd/mtd${index}" "/dev/crumpet/mtd/${label}" || true
+                    fi
+                    ;;
+            esac
+        done < /proc/mtd
+    fi
+else
+    # Attach UBI containers and create /dev/crumpet/* symlinks (non-fatal if NAND is blank).
+    if [ -x /sbin/crumpet-storage.sh ]; then
+        /sbin/sh /sbin/crumpet-storage.sh --init || true
+    fi
+    # Mirror any ubiblock* device nodes into /dev/block/ if devtmpfs placed them directly in /dev/.
+    for blk in /dev/ubiblock*; do
+        [ -b "$blk" ] || continue
+        ln -sf "$blk" "/dev/block/${blk##*/}"
+    done
 fi
-# Mirror any ubiblock* device nodes into /dev/block/ if devtmpfs placed them directly in /dev/.
-for blk in /dev/ubiblock*; do
-    [ -b "$blk" ] || continue
-    ln -sf "$blk" "/dev/block/${blk##*/}"
-done
 
 # Configure MT8167 USB peripheral mode + android_usb FunctionFS for ADB.
 # Sysfs string writes must not include a trailing newline (otherwise the ADB

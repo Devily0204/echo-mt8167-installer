@@ -187,12 +187,18 @@ def bootchain_status(current, is_stock, candidate):
     raise ValueError("bootchain is neither qualified stock nor this unit's exact generated patch; refusing writes")
 
 
-def apply_regions(plan, write, read, event, verify_final=lambda: None):
+def apply_regions(plan, write, read, event, verify_final=lambda: None, prepare=None, on_before_write=None):
     attempted = []
+    notified = False
     try:
         for item in plan:
-            attempted.append(item)
+            if prepare is not None:
+                prepare(item, "new")
             event("write", region=item["name"])
+            if not notified and on_before_write is not None:
+                notified = True
+                on_before_write()
+            attempted.append(item)
             write(item, "new")
             if read(item) != item["new"]:
                 raise RuntimeError("readback mismatch: " + item["name"])
@@ -202,6 +208,8 @@ def apply_regions(plan, write, read, event, verify_final=lambda: None):
         errors = []
         for item in reversed(attempted):
             try:
+                if prepare is not None:
+                    prepare(item, "old")
                 write(item, "old")
                 if read(item) != item["old"]:
                     raise RuntimeError("rollback readback mismatch")
@@ -338,17 +346,20 @@ def install(args):
         if adb("exec-out", "cat", devices[name]) != original:
             raise ValueError("source NAND changed while preparing plan")
 
-    def write(item, kind):
+    remote_write = "/tmp/crumpet-bootchain-install.bin"
+
+    def prepare(item, kind):
         if adb("exec-out", "cat", devices["idme_nand"]) != data["idme"]:
             raise ValueError("physical device changed; refusing write/rollback on another unit")
         path = work / f'{item["name"]}-{kind}.bin'
         if path.read_bytes() != item[kind]:
             raise ValueError("local candidate/backup changed")
-        remote = "/tmp/crumpet-bootchain-install.bin"
-        adb("push", path, remote)
-        if sha(adb("exec-out", "cat", remote)) != sha(item[kind]):
+        adb("push", path, remote_write)
+        if sha(adb("exec-out", "cat", remote_write)) != sha(item[kind]):
             raise ValueError("ADB upload changed")
-        shell(BACKEND, "write", item["device"], item["offset"], remote)
+
+    def write(item, kind):
+        shell(BACKEND, "write", item["device"], item["offset"], remote_write)
 
     def read(item):
         remote = "/tmp/crumpet-bootchain-readback.bin"
@@ -365,7 +376,8 @@ def install(args):
                 or adb("exec-out", "cat", devices["tee1"]) != expected):
             raise RuntimeError("full partition readback mismatch")
 
-    apply_regions(plan, write, read, event, verify_final)
+    on_before_write = getattr(args, "on_before_write", None)
+    apply_regions(plan, write, read, event, verify_final, prepare=prepare, on_before_write=on_before_write)
     event("install-complete", reboot=False)
 
 

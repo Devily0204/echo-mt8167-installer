@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
     [string]$Images,
@@ -11,6 +11,9 @@ param(
     [string]$RecoveryOta,
     [string]$AdbPublicKey,
     [switch]$DownloadDonor,
+    [switch]$BackupOnly,
+    [switch]$PrivacyBackup,
+    [string]$BackupDir,
     [switch]$BootchainOnly,
     [switch]$RootAdb,
     [switch]$UsbOnly,
@@ -174,6 +177,25 @@ function Detect-FastbootBoard([string]$Libusb) {
     }
 }
 
+function Capture-FastbootDiagnostics([string]$Libusb) {
+    $diagArgs = $pythonArgs + @((Join-Path $bundle 'tools/run_echo_fastboot.py'), '--getvar-all')
+    $libusb = if ($Libusb) { $Libusb } else { Find-LibusbDirectory }
+    if ($libusb) { $diagArgs += @('--libusb-dir', $libusb) }
+    $raw = Invoke-Checked $pythonPath $diagArgs 'Could not read Fastboot diagnostics from the connected device'
+    try {
+        # Parse & scrub summary fields via device_report.py (avoids PowerShell 5.1
+        # inline -c quote stripping, case-insensitive ConvertFrom-Json collisions,
+        # and raw secret leakage in exceptions or console output).
+        $summaryArgs = $pythonArgs + @((Join-Path $bundle 'tools/device_report.py'), '--fastboot-summary-stdin')
+        $summaryJson = $raw | & $pythonPath @summaryArgs
+        if ($LASTEXITCODE -ne 0) { throw 'python summary parse failed' }
+        $summary = ($summaryJson -join "`n") | ConvertFrom-Json
+        return @{ Raw = $raw; Summary = $summary }
+    } catch {
+        throw 'Could not parse Fastboot diagnostics output (raw output omitted for privacy).'
+    }
+}
+
 function Start-RamRecovery {
     $usbDirectory = Find-LibusbDirectory
     try {
@@ -216,10 +238,42 @@ if library_path is not None:
         $usbDirectory = Invoke-Checked $pythonPath ($pythonArgs + @('-c', $backendCheck)) 'Could not load libusb after automatic setup'
     }
     if ($usbDirectory) { Write-Host "Using libusb from: $usbDirectory" }
-    $board = Detect-FastbootBoard $usbDirectory
+    if ($BackupOnly) {
+        $step = 'Fastboot diagnostics'
+        $diag = Capture-FastbootDiagnostics $usbDirectory
+        $script:fastbootDiagRaw = $diag.Raw
+        $fbInfo = $diag.Summary
+        $prodStr = if ($fbInfo.product) { $fbInfo.product } else { '?' }
+        $lkStr = if ($fbInfo.lk_build_desc) { $fbInfo.lk_build_desc } else { '?' }
+        Write-Host "Fastboot getvar captured: product=$prodStr, lk=$lkStr, ram_recovery_supported=$($fbInfo.ram_recovery_supported)."
+        if (-not $fbInfo.ram_recovery_supported) {
+            $null = [IO.Directory]::CreateDirectory($script:mode0BackupDir)
+            $reportArgs = $pythonArgs + @(
+                (Join-Path $bundle 'tools/device_report.py'),
+                '--output', $script:mode0BackupDir
+            )
+            if ($PrivacyBackup) {
+                $diag.Raw | & $pythonPath @($reportArgs + @('--privacy', '--fastboot-stdin'))
+                if ($LASTEXITCODE -ne 0) { throw 'Could not generate diagnostics report' }
+            } else {
+                $fbFile = Join-Path $script:mode0BackupDir 'fastboot-getvar-raw.json'
+                [IO.File]::WriteAllText($fbFile, $diag.Raw + "`n", [Text.UTF8Encoding]::new($false))
+                $null = Invoke-Checked $pythonPath ($reportArgs + @('--fastboot-json', $fbFile)) 'Could not generate diagnostics report'
+            }
+            Write-Host "Fastboot diagnostics saved to: $(Join-Path $script:mode0BackupDir 'device-report.txt')" -ForegroundColor Green
+            Write-Host "Full NAND backup was skipped because RAM recovery does not yet support this device/LK build: $($fbInfo.unsupported_reason)." -ForegroundColor Yellow
+            Write-Host 'No data was written to the device. You can share device-report.txt (serial/MAC redacted).'
+            $script:fastbootOnlyDone = $true
+            return
+        }
+        $board = [string]$fbInfo.board
+        $step = 'Start RAM recovery'
+    } else {
+        $board = Detect-FastbootBoard $usbDirectory
+    }
     $script:detectedBoard = $board
     Write-Host "Detected Fastboot board: $board."
-    $recoveryBundle = Ensure-RecoveryBundle $board
+    $recoveryBundle = Ensure-RecoveryBundle $board ([bool]$BackupOnly)
     $runnerArgs = $pythonArgs + @(
         (Join-Path $bundle 'tools/run_echo_fastboot.py'),
         '--bundle', $recoveryBundle,
@@ -232,9 +286,9 @@ if library_path is not None:
     Write-Host 'RAM recovery has started.'
 }
 
-function Ensure-RecoveryBundle([string]$Board = 'crumpet') {
+function Ensure-RecoveryBundle([string]$Board = 'crumpet', [bool]$ReadOnly = $false) {
     if ($Board -notin @('crumpet', 'doebrite')) { throw "Unsupported board: $Board" }
-    $bundleName = if ($Board -eq 'doebrite') { 'doebrite-recovery.bin' } else { 'crumpet-recovery.bin' }
+    $bundleName = if ($ReadOnly) { "$Board-recovery-ro.bin" } elseif ($Board -eq 'doebrite') { 'doebrite-recovery.bin' } else { 'crumpet-recovery.bin' }
     $cand = Join-Path $bundle $bundleName
     $meta = [IO.Path]::ChangeExtension($cand, '.json')
     $initramfs = Join-Path $bundle 'assets/recovery/crumpet-initramfs.cpio.gz'
@@ -249,7 +303,8 @@ function Ensure-RecoveryBundle([string]$Board = 'crumpet') {
                 $ramdiskMatch = ($metaObj.ramdisk_sha256 -eq $initSha)
             }
             $manifestProduct = if ($null -ne $metaObj.target_product) { ([string]$metaObj.target_product).Trim().ToLowerInvariant() } else { '' }
-            if ($manifestProduct -eq $Board -and $metaObj.kernel_sha256 -eq $expectedKernelSha -and $ramdiskMatch) {
+            $manifestReadOnly = [bool]$metaObj.readonly
+            if ($manifestProduct -eq $Board -and $manifestReadOnly -eq $ReadOnly -and $metaObj.kernel_sha256 -eq $expectedKernelSha -and $ramdiskMatch) {
                 return $cand
             }
             Write-Host "Cached $bundleName does not match current release assets; rebuilding." -ForegroundColor Yellow
@@ -299,7 +354,7 @@ function Ensure-RecoveryBundle([string]$Board = 'crumpet') {
     Ensure-Keystone
     $outBundle = Join-Path $bundle $bundleName
     Write-Host "Assembling RAM recovery bundle locally: $bundleName"
-    $null = Invoke-Checked $pythonPath ($pythonArgs + @(
+    $buildArgs = $pythonArgs + @(
         (Join-Path $bundle 'tools/build_echo_fastboot.py'),
         '--kernel', $kernelPath,
         '--ramdisk', $initramfs,
@@ -307,8 +362,10 @@ function Ensure-RecoveryBundle([string]$Board = 'crumpet') {
         '--board', $Board,
         '--lk-loader',
         '--output', $outBundle
-    )) 'Could not build Fastboot RAM recovery bundle'
-    if ($Board -eq 'crumpet') {
+    )
+    if ($ReadOnly) { $buildArgs += '--readonly' }
+    $null = Invoke-Checked $pythonPath $buildArgs 'Could not build Fastboot RAM recovery bundle'
+    if ($Board -eq 'crumpet' -and -not $ReadOnly) {
         $null = Invoke-Checked $pythonPath ($pythonArgs + @(
             (Join-Path $bundle 'tools/device_data.py'),
             '--bundle', $outBundle
@@ -387,7 +444,7 @@ function Backup-Device {
 }
 
 try {
-    foreach ($file in @('tools/install_slot.py', 'tools/install_transaction.py', 'tools/install_bootchain.py', 'tools/donor_ota.py', 'tools/sepolicy_patch.py', 'tools/patch_fireos_root_adb.py', 'tools/backup_device.py', 'tools/finish_install.py', 'tools/run_echo_fastboot.py', 'tools/build_echo_fastboot.py', 'tools/device_data.py', 'tools/doebrite_bootchain.py', 'tools/doebrite_stage2.S', 'assets/rollback/tools.json', 'assets/rollback/crumpet-rollback-mtd', 'assets/rollback/crumpet-rollback-ubi', 'assets/bootchain/profile.json', 'assets/root-adb/manifest.json', 'assets/root-adb/slot-entry.bin', 'assets/root-adb/busybox', 'recovery-tools.json', 'echomuse-install.json')) {
+    foreach ($file in @('tools/install_slot.py', 'tools/install_transaction.py', 'tools/install_bootchain.py', 'tools/donor_ota.py', 'tools/sepolicy_patch.py', 'tools/patch_fireos_root_adb.py', 'tools/backup_device.py', 'tools/device_report.py', 'tools/finish_install.py', 'tools/run_echo_fastboot.py', 'tools/build_echo_fastboot.py', 'tools/device_data.py', 'tools/doebrite_bootchain.py', 'tools/doebrite_stage2.S', 'assets/rollback/tools.json', 'assets/rollback/crumpet-rollback-mtd', 'assets/rollback/crumpet-rollback-ubi', 'assets/bootchain/profile.json', 'assets/root-adb/manifest.json', 'assets/root-adb/slot-entry.bin', 'assets/root-adb/busybox', 'recovery-tools.json', 'echomuse-install.json')) {
         if (-not (Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) {
             throw "Missing bundle file: $file. Extract the entire ZIP into one directory."
         }
@@ -410,8 +467,18 @@ try {
     Write-Host "Python $version and ADB are ready."
 
     $step = 'Installation mode'
-    if ($BootchainOnly -and $RootAdb) {
-        throw '-BootchainOnly and -RootAdb cannot be combined.'
+    $modeCount = @($BackupOnly, $BootchainOnly, $RootAdb | Where-Object { $_ }).Count
+    if ($modeCount -gt 1) {
+        throw '-BackupOnly, -BootchainOnly, and -RootAdb cannot be combined.'
+    }
+    if ($BackupOnly -and ($Images -or ($Config -and $Config -ne '-'))) {
+        throw '-BackupOnly cannot be combined with -Images or -Config.'
+    }
+    if ($PrivacyBackup -and -not $BackupOnly) {
+        throw '-PrivacyBackup can only be used together with -BackupOnly.'
+    }
+    if ($BackupDir -and -not $BackupOnly) {
+        throw '-BackupDir can only be used together with -BackupOnly.'
     }
     if ($BootchainOnly -and ($Images -or ($Config -and $Config -ne '-'))) {
         throw '-BootchainOnly cannot be combined with -Images or -Config.'
@@ -422,15 +489,17 @@ try {
     if ($UsbOnly -and -not $RootAdb) {
         throw '-UsbOnly can only be used together with -RootAdb.'
     }
-    if (-not $BootchainOnly -and -not $RootAdb -and -not $Images -and -not $Config) {
+    if (-not $BackupOnly -and -not $BootchainOnly -and -not $RootAdb -and -not $Images -and -not $Config) {
         Write-Host 'Installation mode:'
+        Write-Host '  0 - Backup & diagnostics only (no writes to device)'
         Write-Host '  1 - Bootchain + Boot/System images (default)'
         Write-Host '  2 - Bootchain only (keep existing Boot/System slots untouched)'
         Write-Host '  3 - Bootchain + FireOS Root-ADB (USB + WLAN)'
         do {
-            $modeChoice = (Read-Host 'Select mode: Enter/1 = Images, 2/B = Boot patch only, 3/R = FireOS Root-ADB, Q = Quit').Trim()
-        } while ($modeChoice -notmatch '^(|1|2|b|boot|bootchain|3|r|root|rootadb|q|quit)$')
+            $modeChoice = (Read-Host 'Select mode: 0 = Backup/Info only, Enter/1 = Images, 2/B = Boot patch only, 3/R = FireOS Root-ADB, Q = Quit').Trim()
+        } while ($modeChoice -notmatch '^(0|backup|info|diag||1|2|b|boot|bootchain|3|r|root|rootadb|q|quit)$')
         if ($modeChoice -match '^(q|quit)$') { throw 'Cancelled.' }
+        if ($modeChoice -match '^(0|backup|info|diag)$') { $BackupOnly = $true }
         if ($modeChoice -match '^(2|b|boot|bootchain)$') { $BootchainOnly = $true }
         if ($modeChoice -match '^(3|r|root|rootadb)$') { $RootAdb = $true }
     }
@@ -438,7 +507,37 @@ try {
     $resolvedConfig = $null
     $adbKeyArgs = @()
     $rootAdbPublicKey = $null
-    if ($BootchainOnly) {
+    $script:mode0BackupDir = $null
+    $script:fastbootDiagRaw = $null
+    $script:fastbootOnlyDone = $false
+    if ($BackupOnly) {
+        if (-not $PrivacyBackup -and -not $CheckOnly -and -not $BackupDir) {
+            Write-Host 'Backup type:'
+            Write-Host '  1 - Full partition backup (all visible MTD partitions; excludes raw OOB/BBT — keep private!)'
+            Write-Host '  2 - Privacy backup (sanitizes IDME/DTB/boot/logs, excludes persist/userdata — safe to share, NOT restorable)'
+            do {
+                $btype = (Read-Host 'Select backup type: Enter/1 = Full backup, 2/P = Privacy backup, Q = Quit').Trim()
+            } while ($btype -notmatch '^(|1|full|bit|2|p|privacy|q|quit)$')
+            if ($btype -match '^(q|quit)$') { throw 'Cancelled.' }
+            if ($btype -match '^(2|p|privacy)$') { $PrivacyBackup = $true }
+        }
+        $backupKind = if ($PrivacyBackup) { 'Privacy backup (sanitizes IDME/DTB/boot/logs, excludes persist/userdata — NOT restorable)' } else { 'Full partition backup (all visible MTD partitions)' }
+        Write-Host "Mode: Backup & diagnostics only — $backupKind. Read-only recovery (no UBI attach, zero NAND writes)."
+        if ($CheckOnly) { exit 0 }
+        if ($BackupDir) {
+            $script:mode0BackupDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BackupDir)
+        } else {
+            $prefix = if ($PrivacyBackup) { 'privacy' } else { 'full' }
+            $defaultBackup = Join-Path $bundle ("private-backups/$prefix-" + [guid]::NewGuid().ToString('N'))
+            Write-Host "Press Enter to use $defaultBackup"
+            $rawBk = (Read-Host 'New backup directory on the PC').Trim().Trim('"')
+            if (-not $rawBk) { $rawBk = $defaultBackup }
+            $script:mode0BackupDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($rawBk)
+        }
+        if (Test-Path -LiteralPath $script:mode0BackupDir) {
+            throw 'The backup destination already exists. Choose a new directory for each backup.'
+        }
+    } elseif ($BootchainOnly) {
         Write-Host 'Mode: Bootchain patch only. Boot/System slots, active slot, and Userdata will not be modified.'
         if ($CheckOnly) { exit 0 }
     } elseif ($RootAdb) {
@@ -524,6 +623,7 @@ try {
             if (Test-FastbootInterface) {
                 $step = 'Start RAM recovery'
                 Start-RamRecovery
+                if ($script:fastbootOnlyDone) { exit 0 }
                 break
             }
             Write-Host 'Check the Action button and the USB data cable.' -ForegroundColor Yellow
@@ -538,6 +638,66 @@ try {
     if ($device -notin @('crumpet', 'doebrite') -or -not $recVer) { throw "Unsupported recovery. Device: '$device', Recovery: '$recVer'." }
     if ($script:detectedBoard -and $script:detectedBoard -ne $device) { throw "Recovery board '$device' differs from detected Fastboot board '$($script:detectedBoard)'." }
     $board = $device
+    if ($BackupOnly) {
+        $roProp = ''
+        try { $roProp = Invoke-Checked $adbPath ($recovery + @('getprop ro.echo.readonly')) 'readonly prop' } catch { }
+        if ($roProp -ne '1') {
+            throw 'Mode 0 requires read-only RAM recovery (ro.echo.readonly=1) to guarantee zero NAND writes. Power-cycle into Fastboot and let Mode 0 start read-only RAM recovery.'
+        }
+        $step = 'Backup and diagnostics'
+        $backupArgs = $pythonArgs + @(
+            (Join-Path $bundle 'tools/backup_device.py'),
+            '--adb', $adbPath, '--serial', $serial, '--output', $script:mode0BackupDir, '--readonly'
+        )
+        if ($PrivacyBackup) {
+            $backupArgs += '--privacy'
+            Write-Host "Creating sanitized privacy backup (NOT restorable; persist/userdata excluded) in: $($script:mode0BackupDir)"
+        } else {
+            Write-Host "Backing up all visible NAND partitions to the PC: $($script:mode0BackupDir)"
+        }
+        & $pythonPath @backupArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Backup failed. Check manifest.json in the backup directory.'
+        }
+        $step = 'Device diagnostics report'
+        $reportArgs = $pythonArgs + @(
+            (Join-Path $bundle 'tools/device_report.py'),
+            '--output', $script:mode0BackupDir,
+            '--adb', $adbPath, '--serial', $serial
+        )
+        if ($PrivacyBackup) { $reportArgs += '--privacy' }
+        if ($script:fastbootDiagRaw) {
+            if ($PrivacyBackup) {
+                $script:fastbootDiagRaw | & $pythonPath @($reportArgs + @('--fastboot-stdin'))
+            } else {
+                $fbFile = Join-Path $script:mode0BackupDir 'fastboot-getvar-raw.json'
+                [IO.File]::WriteAllText($fbFile, $script:fastbootDiagRaw + "`n", [Text.UTF8Encoding]::new($false))
+                & $pythonPath @($reportArgs + @('--fastboot-json', $fbFile))
+            }
+        } else {
+            & $pythonPath @reportArgs
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not generate device-report.txt.'
+        }
+        $step = 'Finish and poweroff'
+        $finishArgs = $pythonArgs + @(
+            (Join-Path $bundle 'tools/finish_install.py'),
+            '--adb', $adbPath, '--serial', $serial, '--readonly'
+        )
+        & $pythonPath @finishArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Backup and report succeeded, but unmount/poweroff failed. Check RAM recovery before disconnecting power.'
+        }
+        if ($PrivacyBackup) {
+            Write-Host "Sanitized privacy backup completed (NOT restorable; safe to share): $($script:mode0BackupDir)" -ForegroundColor Green
+        } else {
+            Write-Host "Full partition backup completed (keep this directory private!): $($script:mode0BackupDir)" -ForegroundColor Green
+        }
+        Write-Host "Shareable diagnostics report (serial/MAC redacted): $(Join-Path $script:mode0BackupDir 'device-report.txt')" -ForegroundColor Green
+        Write-Host 'No data was written to the device. Poweroff was requested and RAM recovery disconnected USB.' -ForegroundColor Green
+        exit 0
+    }
     if ($board -eq 'crumpet') {
         $null = Invoke-Checked $adbPath ($recovery + @('test -x /sbin/crumpet-bootchain')) 'The bootchain helper is missing from RAM recovery. Start RAM recovery from the current ZIP'
     } else {
@@ -646,7 +806,7 @@ try {
         $step = 'Finish and poweroff'
         $finishArgs = $pythonArgs + @(
             (Join-Path $bundle 'tools/finish_install.py'),
-            '--adb', $adbPath, '--serial', $serial
+            '--adb', $adbPath, '--serial', $serial, '--readonly'
         )
         & $pythonPath @finishArgs
         if ($LASTEXITCODE -ne 0) {

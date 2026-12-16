@@ -202,10 +202,16 @@ def digest_file(path: Path) -> str:
 def load_assets(assets_dir: Path = ASSETS_DIR) -> Tuple[Dict[str, Any], bytes, bytes]:
     manifest = json.loads((assets_dir / "manifest.json").read_text(encoding="utf-8"))
     shim = (assets_dir / "slot-entry.bin").read_bytes()
-    busybox = (assets_dir / "busybox").read_bytes()
     if sha(shim) != manifest["slot_entry_sha256"]:
         raise ValueError("assets/root-adb/slot-entry.bin SHA-256 mismatch")
-    if sha(busybox) != manifest["busybox_sha256"]:
+    busybox_path = assets_dir / "busybox"
+    expected_busybox = manifest.get("busybox_sha256")
+    if not busybox_path.is_file() or not expected_busybox:
+        raise FileNotFoundError(
+            "Missing assets/root-adb/busybox (use the packaged release ZIP or build with recovery/build_binaries.sh)"
+        )
+    busybox = busybox_path.read_bytes()
+    if sha(busybox) != expected_busybox:
         raise ValueError("assets/root-adb/busybox SHA-256 mismatch")
     if busybox[:4] != b"\x7fELF":
         raise ValueError("assets/root-adb/busybox is not an ELF binary")
@@ -745,6 +751,8 @@ def install_live(args: argparse.Namespace) -> None:
         sess.shell(f"{mtd_helper_remote} check {boot_dev} 0 {BOOT_MAX_SIZE}")
 
         gpt_dirty = False
+        bcb_dirty = False
+        orig_bcb_sha256 = None
         orig_gpt_bytes = None
         crumpet_bc_dirty = False
         orig_crumpet_boot0 = None
@@ -761,7 +769,19 @@ def install_live(args: argparse.Namespace) -> None:
                     orig_gpt_path = work / "original-brhgptpl_0.bin"
                     orig_gpt_path.write_bytes(sess.exec_out(f"cat {mtd0_dev}"))
                     orig_gpt_bytes = orig_gpt_path.read_bytes()
-                    gpt_dirty = True
+
+                    def _mark_gpt_dirty() -> None:
+                        nonlocal gpt_dirty
+                        gpt_dirty = True
+
+                    def _mark_bcb_dirty() -> None:
+                        nonlocal bcb_dirty
+                        bcb_dirty = True
+
+                    def _record_bcb_snapshot(page_sha: str, _sa: int, _sb: int) -> None:
+                        nonlocal orig_bcb_sha256
+                        orig_bcb_sha256 = page_sha
+
                     doebrite_bootchain.install(SimpleNamespace(
                         adb=args.adb,
                         serial=args.serial,
@@ -770,12 +790,10 @@ def install_live(args: argparse.Namespace) -> None:
                         execute=True,
                         yes=True,
                         helper=mtd_helper_remote,
+                        on_bcb_snapshot=_record_bcb_snapshot,
+                        on_before_bcb_write=_mark_bcb_dirty,
+                        on_before_gpt_write=_mark_gpt_dirty,
                     ))
-                    try:
-                        plan = json.loads((work / "bootchain/install-plan.json").read_text())
-                        gpt_dirty = plan.get("bootchain_state") == "installed"
-                    except (OSError, ValueError):
-                        gpt_dirty = True
                 else:
                     mtd0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
                     tee1_entry = next(p for p in inventory if p["name"] == "tee1")
@@ -783,7 +801,11 @@ def install_live(args: argparse.Namespace) -> None:
                     orig_crumpet_tee1 = sess.exec_out(f"cat /dev/mtd/mtd{tee1_entry['index']}")
                     (work / "original-brhgptpl_0.bin").write_bytes(orig_crumpet_boot0)
                     (work / "original-tee1.bin").write_bytes(orig_crumpet_tee1)
-                    crumpet_bc_dirty = True
+
+                    def _mark_crumpet_bc_dirty() -> None:
+                        nonlocal crumpet_bc_dirty
+                        crumpet_bc_dirty = True
+
                     install_bootchain.install(SimpleNamespace(
                         adb=args.adb,
                         serial=args.serial,
@@ -796,12 +818,8 @@ def install_live(args: argparse.Namespace) -> None:
                         donor_dir=args.donor_dir,
                         donor_ota=args.donor_ota,
                         download_donor=bool(args.download_donor),
+                        on_before_write=_mark_crumpet_bc_dirty,
                     ))
-                    try:
-                        plan = json.loads((work / "bootchain/install-plan.json").read_text())
-                        crumpet_bc_dirty = plan.get("bootchain_state") != "already-installed"
-                    except (OSError, ValueError):
-                        crumpet_bc_dirty = True
 
             boot_dirty = True
             _write_mtd_blocks(
@@ -869,6 +887,33 @@ def install_live(args: argparse.Namespace) -> None:
                     event("rollback-gpt-verified", sha256=sha(orig_gpt_bytes))
                 except BaseException as rb_err:
                     rb_errors.append(f"brhgptpl_0: {rb_err}")
+            if bcb_dirty:
+                try:
+                    bcb_src = work / "bootchain" / "original-bcb-page.bin"
+                    if not bcb_src.is_file():
+                        raise FileNotFoundError(f"Missing Doebrite BCB page snapshot: {bcb_src}")
+                    if not orig_bcb_sha256:
+                        raise ValueError("Missing persisted BCB snapshot SHA-256; refusing unverified BCB restore")
+                    bcb_raw = bcb_src.read_bytes()
+                    if len(bcb_raw) != 4096 or bcb_raw[0x360:0x365] != b"\x00ABB\x01":
+                        raise ValueError("Invalid Doebrite BCB page snapshot")
+                    if sha(bcb_raw) != orig_bcb_sha256:
+                        raise ValueError("Doebrite BCB page snapshot SHA-256 mismatch")
+                    bind()
+                    misc_entry = next(p for p in inventory if p["name"] == "misc")
+                    misc_dev = f"/dev/mtd/mtd{misc_entry['index']}"
+                    _upload_verified(sess, bcb_src, f"{remote_dir}/restore-bcb-page.bin", orig_bcb_sha256)
+                    sess.shell(f"{mtd_helper_remote} bcb-write-page {misc_dev} {remote_dir}/restore-bcb-page.bin")
+                    sess.shell(f"{mtd_helper_remote} bcb-read-page {misc_dev} {remote_dir}/restore-bcb-rb.bin")
+                    if sess.shell("sha256sum " + shlex.quote(f"{remote_dir}/restore-bcb-rb.bin")).split()[0] != orig_bcb_sha256:
+                        raise RuntimeError("BCB page rollback full-page readback mismatch")
+                    status = sess.shell(f"{mtd_helper_remote} bcb-status {misc_dev}")
+                    exp_a, exp_b = f"slot_a={bcb_raw[0x365]:02x}", f"slot_b={bcb_raw[0x366]:02x}"
+                    if exp_a not in status or exp_b not in status:
+                        raise RuntimeError(f"BCB page rollback mismatch: {status!r}")
+                    event("rollback-bcb-verified", sha256=orig_bcb_sha256)
+                except BaseException as rb_err:
+                    rb_errors.append(f"bcb: {rb_err}")
             if crumpet_bc_dirty and orig_crumpet_boot0 is not None and orig_crumpet_tee1 is not None:
                 try:
                     mtd0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")

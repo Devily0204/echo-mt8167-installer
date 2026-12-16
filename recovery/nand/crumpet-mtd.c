@@ -413,7 +413,8 @@ static void rr_store(int fd, const struct mtd_info_user *info, const uint8_t *re
 }
 
 static void cmd_bcb(const char *command, const char *dev, const char *argument) {
-    int writing = strcmp(command, "bcb-status") && strcmp(command, "bcb-read");
+    int writing = strcmp(command, "bcb-status") && strcmp(command, "bcb-read")
+                  && strcmp(command, "bcb-read-page");
     int fd = open_dev(dev, writing ? O_RDWR : O_RDONLY);
     struct mtd_info_user info;
     get_info(fd, dev, &info);
@@ -431,6 +432,32 @@ static void cmd_bcb(const char *command, const char *dev, const char *argument) 
         if (!f || file_size(f) != 832 || fread(record, 1, 832, f) != 832) die("BCB record input must be 832 bytes");
         fclose(f);
         rr_store(fd, &info, record, valid, spare);
+#ifdef CRUMPET_ROLLBACK_TOOL
+    } else if (!strcmp(command, "bcb-read-page")) {
+        FILE *f = fopen(argument, "wb");
+        if (!f || fwrite(record, 1, info.writesize, f) != info.writesize || fclose(f))
+            die("BCB page backup");
+    } else if (!strcmp(command, "bcb-write-page")) {
+        FILE *f = fopen(argument, "rb");
+        uint8_t *pagebuf = malloc(info.writesize);
+        if (!pagebuf) die("BCB page buffer allocation");
+        if (!f || file_size(f) != info.writesize || fread(pagebuf, 1, info.writesize, f) != info.writesize) {
+            if (f) fclose(f);
+            free(pagebuf);
+            die("BCB page input must match writesize (4096 bytes)");
+        }
+        fclose(f);
+        if (memcmp(pagebuf + 0x360, "\0ABB\1", 5) != 0 ||
+            (pagebuf[0x365] == 0x00 && pagebuf[0x366] == 0x00) ||
+            pagebuf[0x365] == 0xff || pagebuf[0x366] == 0xff) {
+            free(pagebuf);
+            errno = EINVAL;
+            die("BCB page input failed Amazon RR signature/slot validation");
+        }
+        memcpy(record, pagebuf, info.writesize);
+        free(pagebuf);
+        rr_store(fd, &info, record, valid, spare);
+#endif
     } else {
         if (!argument || strlen(argument) != 1 || (*argument != 'a' && *argument != 'b')) {
             errno = EINVAL; die("expected slot a or b");
@@ -524,7 +551,8 @@ int main(int argc, char **argv) {
               !strcmp(command, "bcb-activate") || !strcmp(command, "bcb-success")) && argc == 4 && misc)
         cmd_bcb(command, argv[2], argv[3]);
 #ifdef CRUMPET_ROLLBACK_TOOL
-    else if (!strcmp(command, "bcb-select") && argc == 4 && misc)
+    else if ((!strcmp(command, "bcb-select") || !strcmp(command, "bcb-read-page") ||
+              !strcmp(command, "bcb-write-page")) && argc == 4 && misc)
         cmd_bcb(command, argv[2], argv[3]);
 #endif
     else if (!strcmp(command, "info") && argc == 3) cmd_info(argv[2]);

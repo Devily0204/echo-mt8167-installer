@@ -8,12 +8,114 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
+import uuid
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from device_report import (  # noqa: E402
+    GENERIC_PLACEHOLDER_SERIALS,
+    PRIVACY_SANITIZED_MARKER,
+    SANBOOT_MAGIC,
+    collect_idme_secrets,
+    sanitize_boot_image_bytes,
+    sanitize_fdt_bytes,
+    sanitize_idme_bytes,
+    sanitize_tee1_bytes,
+    scrub_text,
+    verify_no_leaks,
+)
 
 # other partitions. Only the first 15,990,784 physical bytes of each slot are
 # ever read or written; clamp the inventory so snapshots never exceed them.
 BOOT_SLOT_PHYSICAL_SIZE = 15990784
 BOOT_SLOT_CHAINB_SIZE = 67108864
 MTD_READ_BLOCK = 262144
+# Only persist (device calibration/DRM) and userdata (UBIFS user/Wi-Fi/account
+# data) are excluded from privacy backups. idme_nand, tee1, boot_a, boot_b,
+# recovery.dtb, and text logs are saved in sanitized/redacted form instead.
+PRIVACY_EXCLUDED_PARTITIONS = frozenset({"persist", "userdata"})
+PRIVACY_SENTINEL_NAME = "DO-NOT-FLASH-PRIVACY-BACKUP.txt"
+PRIVACY_SENTINEL_TEXT = (
+    "DIAGNOSTIC PRIVACY BACKUP ONLY — DO NOT RESTORE OR FLASH!\n"
+    "\n"
+    "This directory was created in Mode 0 (--privacy-backup / -PrivacyBackup).\n"
+    "- Private device fields in idme_nand, embedded DTBs, Root-ADB boot images,\n"
+    "  and logs were zeroed/redacted so this backup can be shared safely.\n"
+    "- persist and userdata were excluded.\n"
+    "- Flashing sanitized files back onto an Echo Dot can permanently brick it.\n"
+    "Always use a private full backup (without --privacy-backup) for restoration.\n"
+)
+
+
+def _file_has_sanitized_marker(path: Path) -> bool:
+    """Return True if a file's head or tail contains a privacy-sanitized binary marker."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            head = fh.read(4096)
+            tail = b""
+            if size > 4096:
+                fh.seek(max(0, size - 4096))
+                tail = fh.read(4096)
+    except OSError:
+        return False
+    if head.startswith(SANBOOT_MAGIC):
+        return True
+    for blob in (head, tail):
+        if PRIVACY_SANITIZED_MARKER in blob or b"<REDACTED_HOST_ADB_PUB>" in blob:
+            return True
+    return False
+
+
+def assert_restorable_backup(path: Path) -> None:
+    """Fail closed if path points to a sanitized privacy backup file or directory."""
+    resolved = Path(path).resolve()
+    candidates = [resolved]
+    if resolved.is_file():
+        if ".sanitized." in resolved.name or _file_has_sanitized_marker(resolved):
+            raise ValueError(
+                f"Refusing to restore/flash sanitized privacy backup file: {resolved.name}. "
+                "Privacy backups have zeroed device fields and must never be flashed."
+            )
+        candidates.append(resolved.parent)
+    for directory in candidates:
+        if not directory.is_dir():
+            continue
+        if (directory / PRIVACY_SENTINEL_NAME).exists():
+            raise ValueError(
+                f"Refusing to restore/flash from privacy backup directory: {directory}. "
+                "Privacy backups are for diagnostics only and must never be flashed."
+            )
+        manifest_path = directory / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                meta = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"Refusing to restore/flash from backup with unreadable or malformed manifest.json: {manifest_path}"
+                ) from exc
+            if not isinstance(meta, dict):
+                raise ValueError(
+                    f"Refusing to restore/flash from backup with invalid manifest.json structure: {manifest_path}"
+                )
+            if (
+                meta.get("backup_type") == "privacy"
+                or meta.get("restorable") is False
+                or meta.get("sanitized") is True
+            ):
+                raise ValueError(
+                    f"Refusing to restore/flash from non-restorable privacy backup: {directory}. "
+                    "Use a full backup created without --privacy-backup."
+                )
+        for child in directory.iterdir():
+            if child.is_file() and (".sanitized." in child.name or _file_has_sanitized_marker(child)):
+                raise ValueError(
+                    f"Refusing to restore/flash directory containing sanitized files ({child.name}): {directory}."
+                )
 
 
 def capture(adb, *parts):
@@ -123,84 +225,207 @@ def _mount_cmd(action, target):
 
 
 def backup(args):
+    privacy = bool(getattr(args, "privacy", False))
+    readonly = bool(getattr(args, "readonly", False))
     adb = [args.adb, "-s", args.serial]
     if (capture(adb, "get-state").strip() != b"recovery"
             or capture(adb, "shell", "getprop ro.product.device").strip() not in (b"crumpet", b"doebrite")
             or not _has_recovery_version(adb)
             or capture(adb, "shell", "id -u").strip() != b"0"):
         raise ValueError("A single rooted Echo MT8167 RAM recovery connection is required")
+    if readonly and capture(adb, "shell", "getprop ro.echo.readonly").strip() != b"1":
+        raise ValueError("Read-only backup requires RAM recovery booted with echo.readonly=1 (no UBI attach)")
     table = capture(adb, "exec-out", "cat /proc/mtd").decode()
     inventory = partitions(table)
     identity_device = next(f'/dev/mtd/mtd{p["index"]}' for p in inventory if p["name"] == "idme_nand")
     identity = capture(adb, "exec-out", "cat " + identity_device)
     identity_hash = hashlib.sha256(identity).hexdigest()
-    required = sum(p["size"] for p in inventory)
+    sanitized_idme, idme_ok = sanitize_idme_bytes(identity) if privacy else (b"", True)
+    idme_secrets = collect_idme_secrets(identity) if privacy else set()
+    if privacy and args.serial.lower() not in GENERIC_PLACEHOLDER_SERIALS:
+        idme_secrets.add(args.serial)
+    if privacy:
+        selected = [p for p in inventory if p["name"] not in PRIVACY_EXCLUDED_PARTITIONS]
+        excluded = [p["name"] for p in inventory if p["name"] in PRIVACY_EXCLUDED_PARTITIONS]
+    else:
+        selected = list(inventory)
+        excluded = []
+    required = sum(p["size"] for p in selected)
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        raise FileExistsError(f"Backup destination already exists: {output}")
     if shutil.disk_usage(output.parent).free < required + 64 * 1024 * 1024:
         raise ValueError(f"Backup needs at least {required + 64 * 1024 * 1024} free bytes on the PC")
-    output.mkdir(exist_ok=False)
-    report = dict(state="incomplete", created_utc=datetime.now(timezone.utc).isoformat(),
-                  adb_serial=args.serial, idme_sha256=identity_hash, partition_bytes=required,
-                  format="ECC-corrected MTD main data, physical offsets preserved",
-                  coverage="every partition in /proc/mtd, including both slots and userdata",
-                  includes_oob=False, includes_unexposed_bbt_tail=False, partitions=[])
-    (output / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
-    unmounted = []
+
+    # In privacy mode, stage raw sensitive dumps in a private temp directory outside
+    # output and assemble the shareable output directory in a sibling staging directory
+    # that is only renamed into place after final leak verification succeeds.
+    raw_stage_ctx = tempfile.TemporaryDirectory(prefix="echo-privacy-raw-") if privacy else None
+    raw_stage = Path(raw_stage_ctx.name) if raw_stage_ctx is not None else None
+    work_out = (
+        output.parent / f".{output.name}.staging-{uuid.uuid4().hex[:8]}"
+        if privacy
+        else output
+    )
+    work_out.mkdir(exist_ok=False)
+    published = False
     try:
-        (output / "proc-mtd.txt").write_text(table)
-        for name, command in (("mounts-before.txt", "cat /proc/mounts"),
-                              ("properties.txt", "getprop"), ("kernel.txt", "uname -a"),
-                              ("kernel-log-before.txt", "dmesg")):
-            (output / name).write_bytes(capture(adb, "exec-out", command))
-        (output / "recovery.dtb").write_bytes(capture(adb, "exec-out", "cat /sys/firmware/fdt"))
-        capture(adb, "shell", "command -v sha256sum; sync")
+        if privacy:
+            (work_out / PRIVACY_SENTINEL_NAME).write_text(PRIVACY_SENTINEL_TEXT, encoding="utf-8")
+        adb_serial_out = (
+            "<REDACTED>"
+            if privacy and args.serial.lower() not in GENERIC_PLACEHOLDER_SERIALS
+            else args.serial
+        )
+        report = dict(state="incomplete", backup_type="privacy" if privacy else "full",
+                      restorable=not privacy,
+                      sanitized=privacy,
+                      sanitized_partitions=[],
+                      readonly_recovery=readonly,
+                      created_utc=datetime.now(timezone.utc).isoformat(),
+                      adb_serial=adb_serial_out,
+                      idme_sha256=None if privacy else identity_hash,
+                      partition_bytes=required,
+                      format=("Sanitized diagnostic backup (NOT RESTORABLE; private fields zeroed/redacted)"
+                              if privacy else "ECC-corrected MTD main data, physical offsets preserved"),
+                      coverage=("all firmware/boot/IDME partitions with private fields sanitized; persist and userdata excluded"
+                                if privacy else "every partition in /proc/mtd, including both slots and userdata"),
+                      excluded_partitions=excluded,
+                      includes_oob=False, includes_unexposed_bbt_tail=False, partitions=[])
+        if privacy:
+            report["warning"] = "DIAGNOSTIC PRIVACY BACKUP ONLY — NOT RESTORABLE! Do not flash these files back to a device."
+        (work_out / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
+        unmounted = []
         try:
-            mounts_before = (output / "mounts-before.txt").read_text()
-            primary_mounts = set(_primary_storage_mounts(mounts_before))
-            for target in storage_mounts(mounts_before):
-                if target in primary_mounts:
-                    unmounted.append(target)
-                capture(adb, "shell", _mount_cmd("unmount", target))
-                if target in storage_mounts(capture(adb, "exec-out", "cat /proc/mounts").decode()):
-                    raise ValueError(f"Could not unmount {target}; backup stopped before installation")
-            for item in inventory:
+            (work_out / "proc-mtd.txt").write_text(table)
+            (work_out / "mounts-before.txt").write_bytes(capture(adb, "exec-out", "cat /proc/mounts"))
+            (work_out / "kernel.txt").write_bytes(capture(adb, "exec-out", "uname -a"))
+            if not privacy:
+                for name, command in (("properties.txt", "getprop"),
+                                      ("kernel-log-before.txt", "dmesg")):
+                    (work_out / name).write_bytes(capture(adb, "exec-out", command))
+                (work_out / "recovery.dtb").write_bytes(capture(adb, "exec-out", "cat /sys/firmware/fdt"))
+            elif idme_ok:
+                for name, command in (("properties.txt", "getprop"),
+                                      ("kernel-log-before.txt", "dmesg")):
+                    raw_out = capture(adb, "exec-out", command)
+                    scrubbed = scrub_text(raw_out.decode("utf-8", "replace"), idme_secrets)
+                    (work_out / name).write_text(scrubbed, encoding="utf-8")
+                raw_fdt = capture(adb, "exec-out", "cat /sys/firmware/fdt")
+                san_fdt, fdt_ok = sanitize_fdt_bytes(raw_fdt, idme_secrets)
+                if fdt_ok:
+                    (work_out / "recovery.sanitized.dtb").write_bytes(san_fdt)
+            capture(adb, "shell", "command -v sha256sum" if readonly else "command -v sha256sum; sync")
+            try:
+                mounts_before = (work_out / "mounts-before.txt").read_text()
+                if readonly and storage_mounts(mounts_before):
+                    raise ValueError("Read-only backup refused: NAND filesystems are already mounted")
+                primary_mounts = set(_primary_storage_mounts(mounts_before))
+                for target in storage_mounts(mounts_before):
+                    if target in primary_mounts:
+                        unmounted.append(target)
+                    capture(adb, "shell", _mount_cmd("unmount", target))
+                    if target in storage_mounts(capture(adb, "exec-out", "cat /proc/mounts").decode()):
+                        raise ValueError(f"Could not unmount {target}; backup stopped before installation")
+                for item in selected:
+                    if storage_mounts(capture(adb, "exec-out", "cat /proc/mounts").decode()):
+                        raise ValueError("NAND was mounted again during backup")
+                    if capture(adb, "exec-out", "cat " + identity_device) != identity:
+                        raise ValueError("Physical device changed during backup")
+                    device = f'/dev/mtd/mtd{item["index"]}'
+                    label = re.sub(r"[^A-Za-z0-9_.-]", "_", item["name"])
+                    filename = f'mtd{item["index"]}-{label}.bin'
+                    part_sanitized = False
+                    if privacy and item["name"] == "idme_nand":
+                        if not idme_ok:
+                            report["excluded_partitions"].append("idme_nand")
+                            continue
+                        filename = f'mtd{item["index"]}-{label}.sanitized.bin'
+                        (work_out / filename).write_bytes(sanitized_idme)
+                        digest = hashlib.sha256(sanitized_idme).hexdigest()
+                        part_sanitized = True
+                        report["sanitized_partitions"].append("idme_nand")
+                        print(f'Backed up sanitized {item["name"]}: {len(sanitized_idme)} bytes', flush=True)
+                    elif privacy and item["name"] in ("tee1", "boot_a", "boot_b"):
+                        if not idme_ok:
+                            report["excluded_partitions"].append(item["name"])
+                            continue
+                        print(f'Backing up {item["name"]}: {item["size"]} bytes', flush=True)
+                        assert raw_stage is not None
+                        staged_raw = raw_stage / filename
+                        try:
+                            digest = copy_partition(adb, device, item["size"], staged_raw)
+                            raw_bytes = staged_raw.read_bytes()
+                        finally:
+                            staged_raw.unlink(missing_ok=True)
+                            staged_raw.with_suffix(staged_raw.suffix + ".partial").unlink(missing_ok=True)
+                        if item["name"] == "tee1":
+                            san_bytes, ok, was_mod = sanitize_tee1_bytes(raw_bytes, idme_secrets)
+                        else:
+                            san_bytes, ok, was_mod = sanitize_boot_image_bytes(raw_bytes, idme_secrets)
+                        if not ok:
+                            report["excluded_partitions"].append(item["name"])
+                            continue
+                        if was_mod:
+                            filename = f'mtd{item["index"]}-{label}.sanitized.bin'
+                            (work_out / filename).write_bytes(san_bytes)
+                            digest = hashlib.sha256(san_bytes).hexdigest()
+                            part_sanitized = True
+                            report["sanitized_partitions"].append(item["name"])
+                        else:
+                            (work_out / filename).write_bytes(raw_bytes)
+                    else:
+                        print(f'Backing up {item["name"]}: {item["size"]} bytes', flush=True)
+                        raw_dest = work_out / filename
+                        digest = copy_partition(adb, device, item["size"], raw_dest)
+                    sysfs = f'/sys/class/mtd/mtd{item["index"]}'
+                    geometry = capture(adb, "exec-out", f'for n in size erasesize writesize oobsize bad_blocks ecc_failures corrected_bits bbtblocks; do if [ -r {sysfs}/$n ]; then echo "$n=$(cat {sysfs}/$n)"; fi; done').decode()
+                    entry_meta = dict(item, file=filename, sha256=digest, sysfs=geometry)
+                    if part_sanitized:
+                        entry_meta["sanitized"] = True
+                    report["partitions"].append(entry_meta)
+                    print(f'Verified {item["name"]}', flush=True)
+                if capture(adb, "exec-out", "cat /proc/mtd").decode() != table:
+                    raise ValueError("MTD layout changed during backup")
                 if storage_mounts(capture(adb, "exec-out", "cat /proc/mounts").decode()):
                     raise ValueError("NAND was mounted again during backup")
-                if capture(adb, "exec-out", "cat " + identity_device) != identity:
-                    raise ValueError("Physical device changed during backup")
-                device = f'/dev/mtd/mtd{item["index"]}'
-                label = re.sub(r"[^A-Za-z0-9_.-]", "_", item["name"])
-                filename = f'mtd{item["index"]}-{label}.bin'
-                print(f'Backing up {item["name"]}: {item["size"]} bytes', flush=True)
-                digest = copy_partition(adb, device, item["size"], output / filename)
-                sysfs = f'/sys/class/mtd/mtd{item["index"]}'
-                geometry = capture(adb, "exec-out", f'for n in size erasesize writesize oobsize bad_blocks ecc_failures corrected_bits bbtblocks; do if [ -r {sysfs}/$n ]; then echo "$n=$(cat {sysfs}/$n)"; fi; done').decode()
-                report["partitions"].append(dict(item, file=filename, sha256=digest, sysfs=geometry))
-                print(f'Verified {item["name"]}', flush=True)
-            if capture(adb, "exec-out", "cat /proc/mtd").decode() != table:
-                raise ValueError("MTD layout changed during backup")
-            if storage_mounts(capture(adb, "exec-out", "cat /proc/mounts").decode()):
-                raise ValueError("NAND was mounted again during backup")
-            (output / "kernel-log-after.txt").write_bytes(capture(adb, "exec-out", "dmesg"))
-        finally:
-            restore_errors = []
-            for target in reversed(unmounted):
-                try:
-                    capture(adb, "shell", _mount_cmd("mount", target))
-                    if target not in storage_mounts(capture(adb, "exec-out", "cat /proc/mounts").decode()):
-                        raise ValueError("mount not restored")
-                except Exception as error:
-                    restore_errors.append(f"{target}: {error}")
-            if restore_errors:
-                raise RuntimeError("Could not restore recovery mounts: " + "; ".join(restore_errors))
-        (output / "SHA256SUMS").write_text("".join(f'{p["sha256"]}  {p["file"]}\n' for p in report["partitions"]))
-        report["state"] = "complete"
-    except BaseException as error:
-        report["error"] = str(error)
-        raise
+                if not privacy:
+                    (work_out / "kernel-log-after.txt").write_bytes(capture(adb, "exec-out", "dmesg"))
+                elif idme_ok:
+                    after_log = capture(adb, "exec-out", "dmesg")
+                    (work_out / "kernel-log-after.txt").write_text(
+                        scrub_text(after_log.decode("utf-8", "replace"), idme_secrets), encoding="utf-8"
+                    )
+            finally:
+                restore_errors = []
+                for target in reversed(unmounted):
+                    try:
+                        capture(adb, "shell", _mount_cmd("mount", target))
+                        if target not in storage_mounts(capture(adb, "exec-out", "cat /proc/mounts").decode()):
+                            raise ValueError("mount not restored")
+                    except Exception as error:
+                        restore_errors.append(f"{target}: {error}")
+                if restore_errors:
+                    raise RuntimeError("Could not restore recovery mounts: " + "; ".join(restore_errors))
+            (work_out / "SHA256SUMS").write_text("".join(f'{p["sha256"]}  {p["file"]}\n' for p in report["partitions"]))
+            report["state"] = "complete"
+            (work_out / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
+            if privacy:
+                verify_no_leaks(work_out, idme_secrets)
+                work_out.rename(output)
+                published = True
+        except BaseException as error:
+            report["state"] = "incomplete"
+            report["error"] = scrub_text(str(error), idme_secrets | {args.serial}) if privacy else str(error)
+            if not privacy:
+                (work_out / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
+            raise
     finally:
-        (output / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
+        if raw_stage_ctx is not None:
+            raw_stage_ctx.cleanup()
+        if privacy and not published and work_out.exists():
+            shutil.rmtree(work_out, ignore_errors=True)
     print(f"Partition backup completed: {output}", flush=True)
 
 
@@ -209,6 +434,8 @@ def main():
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial", default="0123456789ABCDEF")
     parser.add_argument("--output", required=True, type=Path, help="new private backup directory on the PC")
+    parser.add_argument("--privacy", action="store_true", help="exclude personal/identity-bearing partitions and raw logs")
+    parser.add_argument("--readonly", action="store_true", help="require echo.readonly=1 recovery with zero NAND mounts or sync")
     args = parser.parse_args()
     try:
         backup(args)

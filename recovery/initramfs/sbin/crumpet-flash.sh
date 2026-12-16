@@ -6,6 +6,14 @@ PATH="${root}/sbin:/sbin:/system/bin:${PATH}"
 target=$1
 image=$2
 [ -f "$image" ] || exit 2
+head8=$(dd if="$image" bs=8 count=1 2>/dev/null || true)
+case "$head8" in
+    SANBOOT!|SANIDME!|SANTEE1!)
+        echo "Refusing to flash sanitized privacy backup image" >&2; exit 1 ;;
+esac
+if dd if="$image" bs=4096 count=1 2>/dev/null | grep -q "ECHO_PRIVACY_SANITIZED_DO_NOT_FLASH"; then
+    echo "Refusing to flash sanitized privacy backup image" >&2; exit 1
+fi
 mode=${3:-}
 if [ "$mode" = --raw ]; then
     case "$target" in boot_a|boot_b|system_a|system_b) ;; *) exit 2 ;; esac
