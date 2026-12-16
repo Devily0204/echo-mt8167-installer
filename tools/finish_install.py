@@ -44,16 +44,45 @@ def finish(adb, *, readonly=False):
         if writable_mounts(capture(adb, "exec-out", "cat /proc/mounts").decode()):
             raise ValueError("Writable NAND filesystems appeared again; shutdown stopped")
     print("Requesting recovery poweroff", flush=True)
-    capture(adb, "shell", "poweroff -f || reboot -p")
-    deadline = time.monotonic() + 45
-    while time.monotonic() < deadline:
-        state = subprocess.run(adb + ["get-state"], capture_output=True, timeout=10)
-        if state.returncode != 0:
+    # `poweroff -f` commonly tears down USB/adbd before returning exit code 0,
+    # causing `adb shell` to exit with status 255 or time out on the dead link.
+    # Always verify disconnection rather than failing immediately on transport drop.
+    poweroff_rc = None
+    poweroff_err = ""
+    try:
+        proc = subprocess.run(
+            adb + ["shell", "poweroff -f || reboot -p"],
+            capture_output=True,
+            timeout=15,
+        )
+        poweroff_rc = proc.returncode
+        raw_err = getattr(proc, "stderr", b"") or b""
+        poweroff_err = (raw_err.decode("utf-8", "replace") if isinstance(raw_err, (bytes, bytearray)) else str(raw_err)).strip()
+    except subprocess.TimeoutExpired:
+        poweroff_rc = None
+
+    wait_seconds = 45 if poweroff_rc in (None, 0, 255) else 3
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            state = subprocess.run(adb + ["get-state"], capture_output=True, timeout=10)
+            disconnected = state.returncode != 0
+        except subprocess.TimeoutExpired:
+            disconnected = True
+        if disconnected:
             listing = capture(adb[:1], "devices").decode().splitlines()[1:]
             if not any(line.split() and line.split()[0] == adb[-1] for line in listing):
                 print("Poweroff requested; recovery ADB disconnected", flush=True)
                 return
+        if time.monotonic() >= deadline:
+            break
         time.sleep(1)
+    if poweroff_rc not in (None, 0, 255):
+        detail = f": {poweroff_err}" if poweroff_err else ""
+        raise RuntimeError(
+            f"Poweroff command exited with status {poweroff_rc}{detail} and RAM recovery still responds; "
+            "check the device before disconnecting power"
+        )
     raise RuntimeError("RAM recovery still responds after the poweroff request; check the device before disconnecting power")
 
 

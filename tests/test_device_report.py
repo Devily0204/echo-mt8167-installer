@@ -837,11 +837,19 @@ class DeviceReportTests(unittest.TestCase):
             if cmd == "devices": return b"List of devices attached\n"
             return b""
 
+        run_cmds = []
+
+        def fake_fin_run(cmd, **_kw):
+            run_cmds.append(cmd)
+            if cmd[-1] == "poweroff -f || reboot -p":
+                return SimpleNamespace(returncode=255, stderr=b"")
+            return SimpleNamespace(returncode=1, stderr=b"")
+
         with patch.object(finish_install, "capture", side_effect=fake_fin_cap), \
-                patch.object(finish_install.subprocess, "run", return_value=SimpleNamespace(returncode=1)):
+                patch.object(finish_install.subprocess, "run", side_effect=fake_fin_run):
             finish_install.finish(["adb", "-s", "TEST"], readonly=True)
         self.assertFalse(any(c == "sync" or c.startswith("umount ") for c in cmds), cmds)
-        self.assertIn("poweroff -f || reboot -p", cmds)
+        self.assertTrue(any(c[-1] == "poweroff -f || reboot -p" for c in run_cmds), run_cmds)
 
         # 6. --fastboot-summary-stdin CLI scrubs secrets and emits valid JSON.
         import io
