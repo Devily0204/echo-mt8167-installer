@@ -596,9 +596,9 @@ try {
             $settings = Get-Content -LiteralPath $resolvedConfig -Raw -Encoding UTF8 | ConvertFrom-Json
             if (-not $settings.adb.public_key_file) {
                 do {
-                    $keyChoice = (Read-Host 'Authorize this PC for USB root ADB? Y = use or create its ADB key, Enter/N = skip').Trim()
+                    $keyChoice = (Read-Host 'Authorize this PC for USB and WiFi root ADB? Enter/Y = use or create its ADB key, N = skip').Trim()
                 } while ($keyChoice -notmatch '^(|y|yes|n|no)$')
-                if ($keyChoice -match '^(y|yes)$') {
+                if ($keyChoice -match '^(|y|yes)$') {
                     $step = 'ADB key setup'
                     $publicKey = Get-HostAdbPublicKey ([Environment]::GetFolderPath('UserProfile'))
                     $adbKeyArgs = @('--adb-public-key', $publicKey)
