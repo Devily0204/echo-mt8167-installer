@@ -92,6 +92,27 @@
       "tee2_tee_sha256": "e613db5bbdbf4592dbfb08faf9fdf5c16227a1f4f538fe4adbc178b52ac295f9"
     },
     {
+      "name": "ns6565",
+      "description": "Fire OS NS6565 (ns6566/ns6571 preloader + ns6561 TEE1/TEE2)",
+      "boot0_tail_sha256": "acf70b4852c7efc0c09de8776cbe9b5d555003e0e1622692f9bed180f01ea8a9",
+      "boot0_after_donor_sha256": "bce7d4c01f5062bdb48159d467f9bbdbc2e2acfe72d31b4a24c4e951670ea074",
+      "oem_code_sha256": "c9c9da590777086f95c12ef7471dfc333bd1b6f5c5e7cf512223394e91327cc7",
+      "tee1_blocks_sha256": {
+        "0": "c447047cf717217dfb6d0025c428bf46218553f02ece95121dc477c248522ab6",
+        "1": "b6b5ef9f6ac25897768cb8f64f64d93edf770b5b2d492a37fe014b3e1e720b05",
+        "2": "9df2d2d8a1ee0f168bb3ea8f08f745c36d540291caffed56de0933bf7bc099f8",
+        "3": "fcddfd41c57d4b1721901746c34be0ca4368cc4d9604a53f2a507175f75777c0",
+        "4": "a74ee3fbbf335a4956f3ac3319c70db6e9232f24372f8a6d8fde747d604e0f8e",
+        "11": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b"
+      },
+      "tee2_atf_offset": 0,
+      "tee2_atf_size": 58880,
+      "tee2_atf_sha256": "830798ba8fe05562c2a69f704334ce7bb14fd8e10e68576ce2dd3087de512816",
+      "tee2_tee_offset": 59392,
+      "tee2_tee_size": 2305024,
+      "tee2_tee_sha256": "ea101a805cd0a47e2c1519e46f09cae74a49a4a39a9b2f16b2f41ac65bbeb6ac"
+    },
+    {
       "name": "ns6561",
       "description": "Fire OS NS6561/4955",
       "boot0_tail_sha256": "d0650f4839b885da4c2f81054d2938067b691c8a7e09413d64339ed0ddc575ca",

@@ -185,6 +185,65 @@ class TestInstallCrumpetWizard(unittest.TestCase):
                 self.assertIn("deadbee-20250101_010203", report_txt)
                 self.assertNotIn(secret_dsn, report_txt)
 
+    def test_mode1_adb_prompt_defaults_to_yes_and_mentions_wifi(self):
+        for answer, expect_keygen in (("", True), ("y", True), ("n", False)):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as td:
+                fake_bundle = Path(td) / "bundle"
+                for rel in (*wizard.REQUIRED_BUNDLE_FILES, wizard.INITRAMFS_ASSET):
+                    p = fake_bundle / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"stub")
+                img_dir = Path(td) / "imgs"
+                img_dir.mkdir()
+                cfg = Path(td) / "cfg.json"
+                cfg.write_text(json.dumps({
+                    "write_data": True,
+                    "wifi": {"ssid": "Net", "password": "password123"},
+                    "adb": {"public_key_file": ""},
+                }))
+                pub = Path(td) / "adbkey.pub"
+                pub.write_text("QAAA" + "A" * 696 + " user@host\n")
+
+                prompts = []
+                checked_cmds = []
+
+                def fake_input(prompt=""):
+                    prompts.append(prompt)
+                    if len(prompts) == 1:
+                        return answer
+                    return "q"
+
+                def fake_run_checked(cmd, desc, input_text=None):
+                    checked_cmds.append(cmd)
+                    if "-c" in cmd:
+                        return "3.11.0"
+                    if "version" in cmd:
+                        return "Android Debug Bridge version 1.0.41"
+                    if any("install_slot.py" in str(x) for x in cmd):
+                        return "EchoMuse data setup enabled"
+                    if "devices" in cmd:
+                        return "List of devices attached\n\n"
+                    raise AssertionError(f"Unexpected command: {cmd}")
+
+                parser = wizard.build_parser()
+                argv = ["--images", str(img_dir), "--config", str(cfg)]
+                with patch.object(wizard, "find_python", return_value=sys.executable), \
+                        patch.object(wizard, "find_adb", return_value="/usr/bin/adb"), \
+                        patch.object(wizard, "run_checked", side_effect=fake_run_checked), \
+                        patch.object(wizard, "get_host_adb_public_key", return_value=pub) as key_mock, \
+                        patch("builtins.input", side_effect=fake_input):
+                    with self.assertRaisesRegex(wizard.WizardError, "Cancelled"):
+                        wizard.run_wizard(parser.parse_args(argv), bundle=fake_bundle)
+
+                self.assertIn("Authorize this PC for USB and WiFi root ADB? Enter/Y =", prompts[0])
+                self.assertEqual(key_mock.called, expect_keygen)
+                has_key_arg = any("--adb-public-key" in cmd for cmd in checked_cmds)
+                self.assertEqual(has_key_arg, expect_keygen)
+
+        ps1 = (ROOT / "tools" / "Install-Echo.ps1").read_text(encoding="utf-8")
+        self.assertIn("Authorize this PC for USB and WiFi root ADB? Enter/Y = use or create its ADB key, N = skip", ps1)
+        self.assertIn("if ($keyChoice -match '^(|y|yes)$')", ps1)
+
 
 if __name__ == "__main__":
     unittest.main()

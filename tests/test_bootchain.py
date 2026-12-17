@@ -478,6 +478,101 @@ class BootchainChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 installer.extract_oem_code(boot0_b, tee1_e600, profile=prof)
 
+    def test_ns6565_hybrid_profile_disambiguates_shared_tee2_stock_and_ensure(self):
+        import firmware_profile
+        import install_bootchain as installer
+
+        # Verify shipped profile.json pairs ns6571/ns6566 preloader with ns6561 TEE1/TEE2 for ns6565.
+        profiles = {p["name"]: p for p in firmware_profile.get_stock_profiles()}
+        self.assertIn("ns6565", profiles)
+        p65, p71, p61 = profiles["ns6565"], profiles["ns6571"], profiles["ns6561"]
+        for key in ("boot0_tail_sha256", "boot0_after_donor_sha256", "oem_code_sha256"):
+            self.assertEqual(p65[key], p71[key])
+        for key in ("tee1_blocks_sha256", "tee2_atf_offset", "tee2_atf_size",
+                    "tee2_atf_sha256", "tee2_tee_offset", "tee2_tee_size", "tee2_tee_sha256"):
+            self.assertEqual(p65[key], p61[key])
+
+        # Synthetic shared-TEE2 disambiguation: two profiles share identical TEE1/TEE2
+        # but differ in Boot0 preloader / OEM code (modeling ns6565 vs ns6561).
+        h = lambda b: hashlib.sha256(b).hexdigest()
+        donor = make_synthetic_donor()
+        end = 0x8000 + struct.unpack_from("<I", donor, 0x8020)[0]
+
+        boot0_65 = make_synthetic_boot0()
+        boot0_61 = bytearray(boot0_65)
+        boot0_61[0x8310] ^= 0x3C
+        boot0_61[end + 0x10] ^= 0xA5
+        boot0_61 = bytes(boot0_61)
+
+        tee1_shared = make_synthetic_tee1()
+        tee2_shared = make_synthetic_tee2(atf_size=0xE600, tee_offset=0xE800)
+        tee2_other = make_synthetic_tee2(atf_size=0xD600, tee_offset=0xD800)
+
+        def make_prof(name, boot0, tee1, tee2, atf_size, tee_offset):
+            return {
+                "name": name,
+                "boot0_tail_sha256": h(boot0[0x8000:]),
+                "boot0_after_donor_sha256": h(boot0[end:]),
+                "oem_code_sha256": h(boot0[0x8300:0x8300 + STOCK_REF["oem_code_size"]]),
+                "tee1_blocks_sha256": {str(n): h(tee1[n * BLOCK:(n + 1) * BLOCK]) for n in TEE1_BLOCKS},
+                "tee2_atf_offset": 0,
+                "tee2_atf_size": atf_size,
+                "tee2_atf_sha256": h(tee2[:tee_offset]),
+                "tee2_tee_offset": tee_offset,
+                "tee2_tee_size": 0x232C00,
+                "tee2_tee_sha256": h(tee2[tee_offset:tee_offset + 0x200 + 0x232C00]),
+            }
+
+        prof_71 = make_prof("ns6571", boot0_65, tee1_shared, tee2_other, 0xD600, 0xD800)
+        prof_65 = make_prof("ns6565", boot0_65, tee1_shared, tee2_shared, 0xE600, 0xE800)
+        prof_61 = make_prof("ns6561", boot0_61, tee1_shared, tee2_shared, 0xE600, 0xE800)
+
+        with patch.object(firmware_profile, "get_stock_profiles", return_value=[prof_71, prof_65, prof_61]), \
+                patch.dict(firmware_profile.STOCK_REF, {"boot0_brlyt_sha256": h(boot0_65[:0x2000])}):
+            # match_tee2_profiles returns BOTH shared-TEE2 candidates.
+            matches = installer.match_tee2_profiles(tee2_shared)
+            self.assertEqual([p["name"] for p, _ in matches], ["ns6565", "ns6561"])
+
+            # Stock NS6565 selects ns6565 uniquely; Stock NS6561 selects ns6561 uniquely.
+            sel_65, rep_65 = installer.select_stock_profile(boot0_65, tee1_shared, tee2_shared, donor=donor)
+            sel_61, rep_61 = installer.select_stock_profile(boot0_61, tee1_shared, tee2_shared, donor=donor)
+            self.assertEqual(sel_65["name"], "ns6565")
+            self.assertEqual(rep_65["tee2_profile"], "ns6565")
+            self.assertEqual(sel_61["name"], "ns6561")
+            self.assertEqual(rep_61["tee2_profile"], "ns6561")
+
+            # Already-patched NS6565 and NS6561 units disambiguate cleanly under --ensure (allow_patched=True).
+            patched_boot0_65 = installer.device_preloader(boot0_65, tee1_shared, donor=donor, profile=prof_65)
+            oem_65 = installer.extract_oem_code(boot0_65, tee1_shared, profile=prof_65)
+            patched_tee1_65 = bytearray(tee1_shared)
+            patched_tee1_65[0:BLOCK] = b"P" * BLOCK
+            patched_tee1_65[0x2C0000 + 0x16000:0x2C0000 + 0x16000 + len(oem_65)] = oem_65
+
+            patched_boot0_61 = installer.device_preloader(boot0_61, tee1_shared, donor=donor, profile=prof_61)
+            oem_61 = installer.extract_oem_code(boot0_61, tee1_shared, profile=prof_61)
+            patched_tee1_61 = bytearray(tee1_shared)
+            patched_tee1_61[0:BLOCK] = b"P" * BLOCK
+            patched_tee1_61[0x2C0000 + 0x16000:0x2C0000 + 0x16000 + len(oem_61)] = oem_61
+
+            ens_65, _ = installer.select_stock_profile(
+                patched_boot0_65, bytes(patched_tee1_65), tee2_shared, donor=donor, allow_patched=True
+            )
+            ens_61, _ = installer.select_stock_profile(
+                patched_boot0_61, bytes(patched_tee1_61), tee2_shared, donor=donor, allow_patched=True
+            )
+            self.assertEqual(ens_65["name"], "ns6565")
+            self.assertEqual(ens_61["name"], "ns6561")
+
+            # Unqualified pairing (ns6561 preloader + ns6571 TEE2) is still rejected with clear diagnostic message.
+            with self.assertRaisesRegex(ValueError, r"TEE2 matches ns6571, preloader matches ns6561"):
+                installer.select_stock_profile(boot0_61, tee1_shared, tee2_other, donor=donor, allow_patched=True)
+
+            # Tampered TEE1 block on an NS6565 unit is rejected even with allow_patched=True.
+            bad_tee1 = bytearray(tee1_shared)
+            bad_tee1[0] ^= 0xFF
+            with self.assertRaisesRegex(ValueError, r"TEE2 matches ns6565/ns6561"):
+                installer.select_stock_profile(boot0_65, bytes(bad_tee1), tee2_shared, donor=donor, allow_patched=True)
+
     def test_idme_records_scans_all_erase_blocks_in_full_partition(self):
         from firmware_formats import idme_records
         def make_block(serial_bytes: bytes) -> bytes:

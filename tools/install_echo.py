@@ -644,10 +644,10 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                 settings = json.loads(resolved_config.read_text(encoding="utf-8-sig"))
                 if not (settings.get("adb") or {}).get("public_key_file"):
                     while True:
-                        kc = input("Authorize this PC for USB root ADB? Y = use or create its ADB key, Enter/N = skip: ").strip().lower()
+                        kc = input("Authorize this PC for USB and WiFi root ADB? Enter/Y = use or create its ADB key, N = skip: ").strip().lower()
                         if kc in ("", "y", "yes", "n", "no"):
                             break
-                    if kc in ("y", "yes"):
+                    if kc in ("", "y", "yes"):
                         step = "ADB key setup"
                         pub = get_host_adb_public_key(adb_path)
                         adb_key_args = ["--adb-public-key", str(pub)]
