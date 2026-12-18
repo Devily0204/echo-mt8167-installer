@@ -106,6 +106,44 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
+def _ensure_keystone_runtime(venv_python: str) -> None:
+    """keystone-engine imports distutils (removed in Python 3.12+) and, on macOS,
+    ships no arm64 libkeystone. Restore distutils via setuptools and, on macOS,
+    link the Homebrew libkeystone into the package where keystone.py looks for it."""
+    def importable() -> bool:
+        return subprocess.run([venv_python, "-c", "import keystone"], capture_output=True).returncode == 0
+
+    if importable():
+        return
+    subprocess.run([venv_python, "-m", "pip", "install", "--quiet", "setuptools"], capture_output=True)
+    if importable():
+        return
+    if sys.platform != "darwin":
+        raise RuntimeError("keystone is installed but not importable (see the error above).")
+    if not shutil.which("brew"):
+        raise RuntimeError(
+            "keystone needs the native libkeystone library. Install Homebrew and run "
+            "'brew install keystone', then retry."
+        )
+    prefix = subprocess.run(["brew", "--prefix", "keystone"], capture_output=True, text=True).stdout.strip()
+    dylib = Path(prefix) / "lib" / "libkeystone.dylib" if prefix else None
+    if not (dylib and dylib.exists()):
+        run_checked(["brew", "install", "keystone"],
+                    "Could not install keystone via Homebrew (needed for the RAM recovery stage on macOS)")
+        prefix = subprocess.run(["brew", "--prefix", "keystone"], capture_output=True, text=True).stdout.strip()
+        dylib = Path(prefix) / "lib" / "libkeystone.dylib"
+    purelib = subprocess.run(
+        [venv_python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        capture_output=True, text=True).stdout.strip()
+    pkg_dir = Path(purelib) / "keystone"
+    if dylib and dylib.exists() and pkg_dir.is_dir():
+        target = pkg_dir / "libkeystone.dylib"
+        if not target.exists():
+            target.symlink_to(dylib)
+    if not importable():
+        raise RuntimeError("keystone still not importable after setuptools + Homebrew libkeystone.")
+
+
 def ensure_python_packages(python_path: str, packages: List[Tuple[str, str]], bundle: Path = BUNDLE) -> str:
     """Ensure Python modules are importable; create a local .venv on PEP 668 systems if needed."""
     def has_all(py: str) -> bool:
@@ -135,6 +173,8 @@ def ensure_python_packages(python_path: str, packages: List[Tuple[str, str]], bu
         print(f"Installing Python dependencies into {venv_dir}: {', '.join(pip_pkgs)}", flush=True)
         run_checked([str(venv_py), "-m", "pip", "install", "--quiet", *pip_pkgs],
                     f"Could not install Python dependencies ({', '.join(pip_pkgs)})")
+    if any(mod == "keystone" for mod, _ in packages):
+        _ensure_keystone_runtime(str(venv_py))
     if not has_all(str(venv_py)):
         raise RuntimeError(f"Dependencies still missing after install into {venv_dir}")
     return str(venv_py)
@@ -742,9 +782,12 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                     raise RuntimeError("Cancelled.")
                 if choice in ("r", "t"):
                     break
+                if not sys.platform.startswith("linux"):
+                    # The macOS/other probe in check_fastboot_interface imports usb.core,
+                    # so PyUSB must be present before the check, not after it.
+                    python_path = ensure_python_packages(python_path, [("usb.core", "pyusb")], bundle)
                 if check_fastboot_interface(python_path):
                     step = "Start RAM recovery"
-                    python_path = ensure_python_packages(python_path, [("usb.core", "pyusb")], bundle)
                     if args.backup_only:
                         step = "Fastboot diagnostics"
                         fastboot_diag = capture_fastboot_diagnostics(python_path, args, bundle)
