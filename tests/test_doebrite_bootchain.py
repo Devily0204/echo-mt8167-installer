@@ -377,6 +377,21 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
         self.assertTrue(dbc.is_shared_gpt(shared))
         self.assertFalse(dbc.is_shared_gpt(indep))
 
+        # Fail-closed session-marker & GPT safety classification
+        self.assertEqual(dbc.classify_boot_slot_safety(indep, lambda _cmd: "clean"), "independent")
+        self.assertEqual(dbc.classify_boot_slot_safety(indep, lambda _cmd: "stale"), "stale_session")
+        self.assertEqual(dbc.classify_boot_slot_safety(shared, lambda _cmd: "clean"), "shared_gpt")
+        with self.assertRaises(ValueError):
+            dbc.classify_boot_slot_safety(b"", lambda _cmd: "clean")
+        with self.assertRaises(ValueError):
+            dbc.classify_boot_slot_safety(b"\x00" * dbc.BOOT0_SIZE, lambda _cmd: "clean")
+        with self.assertRaisesRegex(ValueError, "Unrecognized Doebrite shared-GPT session marker"):
+            dbc.classify_boot_slot_safety(indep, lambda _cmd: "")
+        with self.assertRaisesRegex(ValueError, "Unrecognized Doebrite shared-GPT session marker"):
+            dbc.has_stale_shared_gpt_session(lambda _cmd: "unexpected")
+        with self.assertRaisesRegex(ValueError, "Unrecognized Doebrite shared-GPT session marker"):
+            dbc.has_stale_shared_gpt_session(lambda _cmd: "error:ls: I/O error")
+
         names = ("idme_nand", "brhgptpl_0", "tee1", "tee2", "boot_a", "boot_b",
                  "persist", "userdata", "misc")
         bad_table = "dev: size erasesize name\n" + "\n".join(

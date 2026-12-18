@@ -104,6 +104,7 @@ EXPECTED_STAGE2_LITERALS = (
 
 ACTIVE_SLOT_SCRIPT = "/sbin/crumpet-active-slot.sh"
 DEFAULT_MTD_HELPER = "/sbin/crumpet-rollback-mtd"
+SHARED_GPT_REBOOT_MARKER = "/tmp/doebrite-gpt-reboot-required"
 BCB_MASK_SUCCESS = 0x80
 
 
@@ -190,6 +191,47 @@ def is_shared_gpt(image: bytes) -> bool:
     except ValueError:
         return False
     return gpt["partitions"][BOOT_B_PARTITION] == (BOOT_A_START_LBA, BOOT_A_64M_END_LBA)
+
+
+def has_stale_shared_gpt_session(shell_fn) -> bool:
+    """Return True if this live RAM recovery session upgraded a shared-slot GPT
+    and therefore still holds the stale boot_b->boot_a MTD mapping in kernel memory.
+    Requires confirmed ENOENT absence to return False; raises ValueError on
+    filesystem errors, empty output, or ambiguous responses (fail closed).
+    """
+    quoted = shlex.quote(SHARED_GPT_REBOOT_MARKER)
+    res = shell_fn(
+        f"if [ -e {quoted} ]; then echo stale; "
+        f"else err=$(ls -d {quoted} 2>&1 >/dev/null); "
+        f"case \"$err\" in *'No such file or directory'*) echo clean ;; "
+        f"*) echo \"error:$err\" ;; esac; fi"
+    ).strip()
+    if res == "stale":
+        return True
+    if res == "clean":
+        return False
+    raise ValueError(
+        f"Unrecognized Doebrite shared-GPT session marker probe response: {res!r}"
+    )
+
+
+def classify_boot_slot_safety(image: bytes, shell_fn) -> str:
+    """Validate Boot0 GPT and the live recovery session marker (fail closed).
+
+    Returns:
+      - ``"shared_gpt"`` if Boot0 has the legacy shared-slot GPT (boot_b aliases boot_a).
+      - ``"stale_session"`` if Boot0 is independent but this recovery session upgraded a shared GPT.
+      - ``"independent"`` only when Boot0 passes ``validate_boot0()`` with separate boot_a/boot_b
+        AND the session marker probe explicitly confirms ``"clean"``.
+
+    Raises ValueError if Boot0 is truncated/invalid or the session marker probe is ambiguous.
+    """
+    gpt = validate_boot0(image)
+    if gpt["partitions"][BOOT_B_PARTITION] == (BOOT_A_START_LBA, BOOT_A_64M_END_LBA):
+        return "shared_gpt"
+    if has_stale_shared_gpt_session(shell_fn):
+        return "stale_session"
+    return "independent"
 
 
 def is_gpt_64m(image: bytes) -> bool:
@@ -762,6 +804,11 @@ def install(args) -> None:
                 slot_a_final, slot_b_final = slot_a_after, slot_b_after
                 event("bcb-verified", slot_a=f"{slot_a_after:02x}", slot_b=f"{slot_b_after:02x}", repaired=True)
             if gpt_item is not None:
+                if shared_gpt:
+                    quoted_marker = shlex.quote(SHARED_GPT_REBOOT_MARKER)
+                    shell(f": > {quoted_marker} && [ -e {quoted_marker} ]")
+                    if not has_stale_shared_gpt_session(shell):
+                        raise RuntimeError("Failed to verify Doebrite shared-GPT reboot marker before GPT write")
                 try:
                     apply_regions(
                         [gpt_item],
@@ -777,6 +824,15 @@ def install(args) -> None:
                         prepare=prepare,
                         on_before_write=notify_gpt_write,
                     )
+                except BaseException:
+                    if shared_gpt:
+                        try:
+                            cur_after = _adb_capture(adb, "exec-out", "cat " + boot0_dev)
+                            if _sha(cur_after) == _sha(original):
+                                shell(f"rm -f {shlex.quote(SHARED_GPT_REBOOT_MARKER)}")
+                        except Exception:
+                            pass
+                    raise
                 finally:
                     try:
                         current = _adb_capture(adb, "exec-out", "cat " + boot0_dev)

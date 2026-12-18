@@ -10,5 +10,6 @@ crumpet-recovery.bin
 crumpet-recovery.json
 doebrite-recovery.bin
 doebrite-recovery.json
+install.json
 echomuse-install.json
 *.partial

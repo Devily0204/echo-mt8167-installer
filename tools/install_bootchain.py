@@ -186,6 +186,216 @@ def validate_tee2(tee2):
     return report
 
 
+_EXPECTED_DTB_RESERVATIONS = b"".join(
+    struct.pack(">QQ", addr, size) for addr, size in (
+        (0x46C00000, 0x40000), (0x4E000000, 0x20000), (0x4FE00000, 0x200000),
+        (0x40000000, 0x8000), (0x40C0F000, 0x1000),
+        (0x42000000, 0x200000), (0x4F7C0000, 0x640000),
+    )
+) + bytes(16)
+
+
+def _find_fdt_initrd_end_offset(dtb):
+    """Return the byte offset of /chosen/linux,initrd-end value in a parsed FDT, or None."""
+    if len(dtb) < 40:
+        return None
+    _, total, off_struct, off_strings, *_ = struct.unpack_from(">10I", dtb)
+    if total != len(dtb) or not (40 <= off_struct < off_strings <= total):
+        return None
+    strings = dtb[off_strings:]
+    pos, path = off_struct, []
+    while pos + 4 <= off_strings:
+        token = struct.unpack_from(">I", dtb, pos)[0]
+        if token == 1:
+            end = dtb.find(0, pos + 4, off_strings)
+            if end < 0:
+                return None
+            path.append(dtb[pos + 4:end].decode("ascii", errors="strict"))
+            pos = (end + 1 + 3) & ~3
+        elif token == 2:
+            if not path:
+                return None
+            path.pop()
+            pos += 4
+        elif token == 3:
+            if pos + 12 > off_strings:
+                return None
+            length, nameoff = struct.unpack_from(">II", dtb, pos + 4)
+            end_name = strings.find(0, nameoff)
+            if end_name < 0:
+                return None
+            name = strings[nameoff:end_name]
+            if path == ["", "chosen"] and name == b"linux,initrd-end" and length == 4:
+                return pos + 12
+            pos = (pos + 12 + length + 3) & ~3
+        elif token == 4:
+            pos += 4
+        elif token == 9:
+            break
+        else:
+            return None
+    return None
+
+
+def _extract_leftover_block11_serial(tee1, *, donor=None):
+    """Structurally and cryptographically verify that TEE1 block 11 holds an exact
+    256 KiB prior echo-mt8167-installer slot_loader stage (e.g. after an Amazon OTA
+    rewrote brhgptpl_0 and TEE1 blocks 0..8 back to stock while leaving block 11
+    untouched), returning the embedded DTB serial string or None if invalid.
+    """
+    import donor_ota
+    import firmware_dtb
+    import lk_bootargs
+    import slot_loader
+    from firmware_formats import fdt_properties
+    from firmware_profile import STOCK_REF, get_stock_profiles, select_firmware_bridge
+
+    if len(tee1) != STOCK_REF["tee1_size"]:
+        return None
+    block11 = tee1[11 * BLOCK:12 * BLOCK]
+
+    # 1. Embedded Flattened Device Tree (0x2400..0x14000): full structural + reservation validation
+    fdt_magic, fdt_size, off_struct, off_strings, off_rsv = struct.unpack_from(">5I", block11, 0x2400)
+    if fdt_magic != 0xD00DFEED or not (0x100 <= fdt_size <= 0x14000 - 0x2400):
+        return None
+    dtb = block11[0x2400:0x2400 + fdt_size]
+    if block11[0x2400 + fdt_size:0x14000] != b"\xff" * (0x14000 - (0x2400 + fdt_size)):
+        return None
+    if not (40 <= off_rsv <= off_struct < off_strings <= fdt_size):
+        return None
+    if dtb[off_rsv:off_struct] != _EXPECTED_DTB_RESERVATIONS:
+        return None
+    try:
+        nodes = fdt_properties(dtb)
+        initrd_end_offset = _find_fdt_initrd_end_offset(dtb)
+    except (ValueError, KeyError, UnicodeDecodeError, struct.error):
+        return None
+    if initrd_end_offset is None:
+        return None
+
+    # Board compatibility, required functional nodes (/psci, mediatek,mtee), bootargs & serial consistency
+    root_compat = [c for c in nodes.get("/", {}).get("compatible", b"").split(b"\0") if c]
+    if len([c for c in firmware_dtb.SUPPORTED_COMPATIBLES if c in root_compat]) != 1:
+        return None
+    psci_node = nodes.get("/psci", {})
+    if not psci_node.get("compatible", b"").startswith(b"arm,psci") or psci_node.get("method") != b"smc\0":
+        return None
+    has_mtee_node = any(
+        path != "/" and b"mediatek,mtee" in [c for c in props.get("compatible", b"").split(b"\0") if c]
+        for path, props in nodes.items()
+    )
+    if not has_mtee_node:
+        return None
+
+    serial_raw = nodes.get("/idme/serial", {}).get("value", b"").rstrip(b"\0")
+    try:
+        serial_text = serial_raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if not serial_text or any(ch.isspace() for ch in serial_text):
+        return None
+    chosen = nodes.get("/chosen", {})
+    if (chosen.get("linux,initrd-start") != struct.pack(">I", 0x44000000)
+            or chosen.get("linux,initrd-end") != struct.pack(">I", 0x44000000)):
+        return None
+    bootargs = chosen.get("bootargs", b"")
+    try:
+        bootargs_text = bootargs.rstrip(b"\0").decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    tokens = bootargs_text.split()
+    serial_tokens = [tok for tok in tokens if tok.startswith("androidboot.serialno=")]
+    if (tokens.count("androidboot.slot_suffix=_a") != 1
+            or tokens.count("ubi.block=1,0") != 1
+            or bootargs.count(b"ubiblock1_0") != 1
+            or serial_tokens != [f"androidboot.serialno={serial_text}"]):
+        return None
+
+    # 2. Exact software dummy MEID (0x15100..0x15110) and verified stock OEM code (0x16000..)
+    if block11[0x15100:0x15110] != b"EchoMuseDummyID1":
+        return None
+    oem_size = STOCK_REF["oem_code_size"]
+    oem_end = 0x16000 + oem_size
+    oem_code = block11[0x16000:oem_end]
+    known_oem_shas = {p["oem_code_sha256"] for p in get_stock_profiles()}
+    if sha(oem_code) not in known_oem_shas:
+        return None
+
+    # 3. Tail (0x3B000..0x40000): either unused 0xFF or valid prepared MTK ATAGs
+    tail = block11[0x3B000:BLOCK]
+    fastboot_args = None
+    if tail != b"\xff" * (BLOCK - 0x3B000):
+        raw_atags = block11[0x3B000:0x3B400]
+        try:
+            if lk_bootargs.prepare(raw_atags) != raw_atags:
+                return None
+        except ValueError:
+            return None
+        fastboot_args = raw_atags
+
+    # 4. Full 256 KiB exact provenance check: reconstruct the entire slot_loader stage
+    # (executable code 0x0000..0x1800, guard, UART helper, CRPNLD01 frame, OPS, entry stub,
+    # DTB, bridge, MEID, OEM code, ATAGs, fastboot stub, and every padding byte) via slot_loader.build.
+    if donor is None:
+        try:
+            donor, _ = donor_ota.load_donor_pair()
+        except (FileNotFoundError, ValueError):
+            return None
+    size_pairs = sorted({(p["tee2_atf_size"], p["tee2_tee_size"]) for p in get_stock_profiles()})
+    for atf_size, tee_size in size_pairs:
+        try:
+            bridge = select_firmware_bridge(atf_size)
+        except ValueError:
+            continue
+        cfg = {
+            "dtb": dtb,
+            "initrd_end_offset": initrd_end_offset,
+            "bridge": bytes(bridge),
+            "oem": oem_code,
+            "meid": b"EchoMuseDummyID1",
+            "donor": donor,
+            "atf_size": atf_size,
+            "tee_size": tee_size,
+        }
+        if fastboot_args is not None:
+            cfg["fastboot_args"] = fastboot_args
+        try:
+            rebuilt = slot_loader.build(firmware=cfg, uart=True)
+        except (AssertionError, ValueError):
+            continue
+        if rebuilt == block11:
+            return serial_text
+    return None
+
+
+def has_leftover_patched_tee1_block11(tee1, *, expected_serial=None, donor=None):
+    serial = _extract_leftover_block11_serial(tee1, donor=donor)
+    if serial is None:
+        return False
+    if expected_serial is not None and serial != expected_serial:
+        return False
+    return True
+
+
+def is_stock_with_leftover_block11(current, tee1, *, profile=None, expected_serial=None, donor=None):
+    """Return True iff Boot0 and TEE1 blocks 0..4 match a qualified stock profile
+    and ONLY TEE1 block 11 holds a verified leftover slot_loader stage.
+    """
+    from firmware_profile import STOCK_REF, get_stock_profiles
+    validate_boot_layout(current)
+    prof = profile if profile is not None else get_stock_profiles()[0]
+    if (sha(current[:0x2000]) != STOCK_REF["boot0_brlyt_sha256"]
+            or sha(current[0x8000:]) != prof["boot0_tail_sha256"]
+            or len(tee1) != STOCK_REF["tee1_size"]):
+        return False
+    block_hashes = prof["tee1_blocks_sha256"]
+    if not all(sha(tee1[n * BLOCK:(n + 1) * BLOCK]) == block_hashes[str(n)] for n in (0, 1, 2, 3, 4)):
+        return False
+    if sha(tee1[11 * BLOCK:12 * BLOCK]) == block_hashes["11"]:
+        return False
+    return has_leftover_patched_tee1_block11(tee1, expected_serial=expected_serial, donor=donor)
+
+
 def is_stock_bootchain(current, tee1, *, profile=None):
     from firmware_profile import STOCK_REF, TEE1_BLOCKS, get_stock_profiles
     validate_boot_layout(current)
@@ -210,7 +420,9 @@ def device_preloader(current, tee1, donor=None, *, allow_patched=False, profile=
     end = 0x8000 + struct.unpack_from("<I", donor, 0x8020)[0]
     if not 0x8300 < end <= len(donor) <= BLOCK:
         raise ValueError("invalid donor GFH length")
-    if is_stock_bootchain(current, tee1, profile=prof):
+    if is_stock_bootchain(current, tee1, profile=prof) or (
+        allow_patched and is_stock_with_leftover_block11(current, tee1, profile=prof, donor=donor)
+    ):
         return current[:0x8000] + donor[0x8000:end] + current[end:]
     if (allow_patched
             and current[0x8000:end] == donor[0x8000:end]
@@ -333,6 +545,20 @@ def install(args):
         donor=donor_preloader, allow_patched=ensure,
     )
     stock = is_stock_bootchain(backups["brhgptpl_0"], backups["tee1"], profile=stock_profile)
+    post_ota_leftover = (
+        ensure
+        and not stock
+        and is_stock_with_leftover_block11(
+            backups["brhgptpl_0"], backups["tee1"],
+            profile=stock_profile, expected_serial=data["serial"], donor=donor_preloader,
+        )
+    )
+    if post_ota_leftover:
+        event("post-ota-leftover-block11", profile=stock_profile["name"])
+    elif ensure and not stock and is_stock_with_leftover_block11(
+        backups["brhgptpl_0"], backups["tee1"], profile=stock_profile, donor=donor_preloader
+    ):
+        raise ValueError("TEE1 block 11 belongs to a different device serial; refusing writes")
     preloader = device_preloader(backups["brhgptpl_0"], backups["tee1"],
                                  donor=donor_preloader, allow_patched=ensure, profile=stock_profile)
     oem_code = extract_oem_code(backups["brhgptpl_0"], backups["tee1"],
@@ -363,8 +589,11 @@ def install(args):
             tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
         )
     new_tee1 = (work / "firmware/tee1_firmware_candidate.bin").read_bytes()
-    state = bootchain_status((backups["brhgptpl_0"], backups["tee1"]),
-                             stock, (preloader, new_tee1))
+    state = (
+        "stock-after-ota"
+        if post_ota_leftover
+        else bootchain_status((backups["brhgptpl_0"], backups["tee1"]), stock, (preloader, new_tee1))
+    )
     if state == "already-installed":
         if adb("exec-out", "cat", devices["idme_nand"]) != data["idme"]:
             raise ValueError("device identity changed")
