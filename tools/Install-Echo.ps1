@@ -17,6 +17,8 @@ param(
     [switch]$BootchainOnly,
     [switch]$RootAdb,
     [switch]$UsbOnly,
+    [switch]$BlockOta,
+    [switch]$NoBlockOta,
     [switch]$CheckOnly
 )
 
@@ -431,6 +433,32 @@ function Ensure-DonorBootchain {
     }
 }
 
+function Confirm-BlockAmazonOta([bool]$Mode2) {
+    Write-Host 'Amazon OTA protection (recommended for Stock FireOS):'
+    if ($Mode2) {
+        Write-Host '  Blocking Amazon OTA updates installs a minimal RAM overlay in the target boot slot'
+        Write-Host '  (disables otad/ace_otad/update_engine; System, Userdata, and SELinux Enforcing stay untouched).'
+        $prompt = 'Block Amazon OTA updates on Stock FireOS? Enter/Y = block OTAs (recommended), N = keep boot slots untouched'
+    } else {
+        Write-Host '  Blocking Amazon OTA updates configures the same boot RAM overlay to disable stock'
+        Write-Host '  otad/ace_otad/update_engine services at boot (active once the overlay verifies on boot).'
+        $prompt = 'Block Amazon OTA updates on Stock FireOS? Enter/Y = block OTAs (recommended), N = allow OTAs'
+    }
+    do {
+        $choice = (Read-Host $prompt).Trim()
+    } while ($choice -notmatch '^(|y|yes|n|no)$')
+    if ($choice -match '^(|y|yes)$') { return $true }
+
+    Write-Host 'WARNING: Unblocked Amazon OTA updates can overwrite the bootchain patch (brhgptpl_0), leaving the device in a mixed bootchain state or breaking future compatibility/Root-ADB.' -ForegroundColor Yellow
+    Write-Host 'Only proceed without OTA blocking if you block Amazon update servers yourself (e.g. via router/firewall).' -ForegroundColor Yellow
+    do {
+        $confirm = (Read-Host 'Confirm you will block Amazon updates yourself? Y = continue WITHOUT OTA blocking, Enter/N = enable OTA blocking').Trim()
+    } while ($confirm -notmatch '^(|y|yes|n|no)$')
+    if ($confirm -match '^(y|yes)$') { return $false }
+    Write-Host 'Amazon OTA blocking enabled.'
+    return $true
+}
+
 function Backup-Device {
     $backupArgs = $pythonArgs + @(
         (Join-Path $bundle 'tools/backup_device.py'),
@@ -444,7 +472,7 @@ function Backup-Device {
 }
 
 try {
-    foreach ($file in @('tools/install_slot.py', 'tools/install_transaction.py', 'tools/install_bootchain.py', 'tools/donor_ota.py', 'tools/sepolicy_patch.py', 'tools/patch_fireos_root_adb.py', 'tools/backup_device.py', 'tools/device_report.py', 'tools/finish_install.py', 'tools/run_echo_fastboot.py', 'tools/build_echo_fastboot.py', 'tools/device_data.py', 'tools/doebrite_bootchain.py', 'tools/doebrite_stage2.S', 'assets/rollback/tools.json', 'assets/rollback/crumpet-rollback-mtd', 'assets/rollback/crumpet-rollback-ubi', 'assets/bootchain/profile.json', 'assets/root-adb/manifest.json', 'assets/root-adb/slot-entry.bin', 'assets/root-adb/busybox', 'recovery-tools.json', 'echomuse-install.json')) {
+    foreach ($file in @('tools/install_slot.py', 'tools/install_transaction.py', 'tools/install_bootchain.py', 'tools/donor_ota.py', 'tools/sepolicy_patch.py', 'tools/patch_fireos_root_adb.py', 'tools/backup_device.py', 'tools/device_report.py', 'tools/finish_install.py', 'tools/run_echo_fastboot.py', 'tools/build_echo_fastboot.py', 'tools/device_data.py', 'tools/doebrite_bootchain.py', 'tools/doebrite_stage2.S', 'assets/rollback/tools.json', 'assets/rollback/crumpet-rollback-mtd', 'assets/rollback/crumpet-rollback-ubi', 'assets/bootchain/profile.json', 'assets/root-adb/manifest.json', 'assets/root-adb/slot-entry.bin', 'assets/root-adb/busybox', 'recovery-tools.json', 'install.json')) {
         if (-not (Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) {
             throw "Missing bundle file: $file. Extract the entire ZIP into one directory."
         }
@@ -489,14 +517,20 @@ try {
     if ($UsbOnly -and -not $RootAdb) {
         throw '-UsbOnly can only be used together with -RootAdb.'
     }
+    if ($BlockOta -and $NoBlockOta) {
+        throw '-BlockOta and -NoBlockOta cannot be combined.'
+    }
+    if (($BlockOta -or $NoBlockOta) -and -not ($BootchainOnly -or $RootAdb)) {
+        throw '-BlockOta and -NoBlockOta can only be used together with -BootchainOnly or -RootAdb.'
+    }
     if (-not $BackupOnly -and -not $BootchainOnly -and -not $RootAdb -and -not $Images -and -not $Config) {
         Write-Host 'Installation mode:'
         Write-Host '  0 - Backup & diagnostics only (no writes to device)'
         Write-Host '  1 - Bootchain + Boot/System images (default)'
-        Write-Host '  2 - Bootchain only (keep existing Boot/System slots untouched)'
+        Write-Host '  2 - Bootchain patch + optional FireOS Amazon OTA blocker'
         Write-Host '  3 - Bootchain + FireOS Root-ADB (USB + WLAN)'
         do {
-            $modeChoice = (Read-Host 'Select mode: 0 = Backup/Info only, Enter/1 = Images, 2/B = Boot patch only, 3/R = FireOS Root-ADB, Q = Quit').Trim()
+            $modeChoice = (Read-Host 'Select mode: 0 = Backup/Info only, Enter/1 = Images, 2/B = Bootchain (+ OTA block), 3/R = FireOS Root-ADB, Q = Quit').Trim()
         } while ($modeChoice -notmatch '^(0|backup|info|diag||1|2|b|boot|bootchain|3|r|root|rootadb|q|quit)$')
         if ($modeChoice -match '^(q|quit)$') { throw 'Cancelled.' }
         if ($modeChoice -match '^(0|backup|info|diag)$') { $BackupOnly = $true }
@@ -510,6 +544,7 @@ try {
     $script:mode0BackupDir = $null
     $script:fastbootDiagRaw = $null
     $script:fastbootOnlyDone = $false
+    $blockOtaResolved = $false
     if ($BackupOnly) {
         if (-not $PrivacyBackup -and -not $CheckOnly -and -not $BackupDir) {
             Write-Host 'Backup type:'
@@ -538,7 +573,22 @@ try {
             throw 'The backup destination already exists. Choose a new directory for each backup.'
         }
     } elseif ($BootchainOnly) {
-        Write-Host 'Mode: Bootchain patch only. Boot/System slots, active slot, and Userdata will not be modified.'
+        if ($CheckOnly) {
+            $blockOtaResolved = -not $NoBlockOta
+        } elseif ($BlockOta) {
+            $blockOtaResolved = $true
+        } elseif ($NoBlockOta) {
+            $blockOtaResolved = $false
+        } else {
+            $blockOtaResolved = Confirm-BlockAmazonOta $true
+        }
+        if ($blockOtaResolved) {
+            $step = 'OTA-blocker assets'
+            $null = Invoke-Checked $pythonPath ($pythonArgs + @((Join-Path $bundle 'tools/patch_fireos_root_adb.py'), '--check-assets')) 'OTA-blocker assets are invalid'
+            Write-Host 'Mode: Bootchain patch + Stock FireOS Amazon OTA blocker (System and Userdata untouched).'
+        } else {
+            Write-Host 'Mode: Bootchain patch only (Amazon OTA blocking disabled). Boot/System slots, active slot, and Userdata will not be modified.'
+        }
         if ($CheckOnly) { exit 0 }
     } elseif ($RootAdb) {
         $step = 'Root-ADB assets and key'
@@ -548,7 +598,7 @@ try {
             $rootAdbPublicKey = (Resolve-Path -LiteralPath $AdbPublicKey).Path
             Write-Host "Using specified public ADB key: $rootAdbPublicKey"
         } elseif ($Config -ne '-') {
-            $cfgCandidate = if ($Config) { $Config } else { Join-Path $bundle 'echomuse-install.json' }
+            $cfgCandidate = if ($Config) { $Config } else { Join-Path $bundle 'install.json' }
             if ($Config -and -not (Test-Path -LiteralPath $cfgCandidate -PathType Leaf)) { throw "JSON file not found: $Config" }
             $cfgKey = Resolve-ConfigAdbPublicKey $cfgCandidate
             if ($cfgKey) {
@@ -558,8 +608,18 @@ try {
         }
         if ($rootAdbPublicKey) { $checkArgs += @('--adb-public-key', $rootAdbPublicKey) }
         $assetStatus = Invoke-Checked $pythonPath $checkArgs 'Root-ADB assets or ADB public key are invalid'
+        if ($CheckOnly) {
+            $blockOtaResolved = -not $NoBlockOta
+        } elseif ($BlockOta) {
+            $blockOtaResolved = $true
+        } elseif ($NoBlockOta) {
+            $blockOtaResolved = $false
+        } else {
+            $blockOtaResolved = Confirm-BlockAmazonOta $false
+        }
         $transportDesc = if ($UsbOnly) { 'USB only' } else { 'USB + WLAN (tcp/5555)' }
-        Write-Host "Mode: Bootchain patch + FireOS Root-ADB ($transportDesc). $assetStatus."
+        $otaDesc = if ($blockOtaResolved) { 'Amazon OTA blocker enabled' } else { 'Amazon OTA blocker disabled' }
+        Write-Host "Mode: Bootchain patch + FireOS Root-ADB ($transportDesc; $otaDesc). $assetStatus."
         if ($CheckOnly) { exit 0 }
         if (-not $rootAdbPublicKey) {
             $rootAdbPublicKey = Get-HostAdbPublicKey ([Environment]::GetFolderPath('UserProfile'))
@@ -573,9 +633,9 @@ try {
         if (-not $Images -or -not (Test-Path -LiteralPath $Images -PathType Container)) { throw "Image directory not found: $Images" }
         $Images = (Resolve-Path -LiteralPath $Images).Path
         if (-not $Config -and -not $CheckOnly) {
-            Write-Host "Press Enter to use $bundle\echomuse-install.json. Enter '-' to install images without data setup."
+            Write-Host "Press Enter to use $bundle\install.json. Enter '-' to install images without data setup."
             $Config = (Read-Host 'Path to the JSON file').Trim().Trim('"')
-            if (-not $Config) { $Config = Join-Path $bundle 'echomuse-install.json' }
+            if (-not $Config) { $Config = Join-Path $bundle 'install.json' }
         }
         $installArgs = $pythonArgs + @((Join-Path $bundle 'tools/install_slot.py'), '--images', $Images, '--adb', $adbPath)
         if ($Config -and $Config -ne '-') {
@@ -711,6 +771,8 @@ try {
     $target = if ($active -eq 'a') { 'B' } else { 'A' }
 
     $rootAdbInfo = $null
+    $otaBlockInfo = $null
+    $otaBlockMode = 'disabled'
     if ($RootAdb) {
         $step = 'Inspect FireOS slots for Root-ADB'
         $inspectRaw = Invoke-Checked $pythonPath ($pythonArgs + @(
@@ -718,6 +780,35 @@ try {
             '--adb', $adbPath, '--serial', $serial, '--inspect-json'
         )) 'Could not find a supported Stock FireOS system slot on this Dot'
         $rootAdbInfo = $inspectRaw | ConvertFrom-Json
+        if ($rootAdbInfo.board -and $rootAdbInfo.board -ne $board) {
+            throw 'Root-ADB inspection board differs from the recovery board.'
+        }
+    } elseif ($BootchainOnly -and $blockOtaResolved) {
+        $step = 'Inspect FireOS slots for Amazon OTA blocker'
+        $inspectRaw = Invoke-Checked $pythonPath ($pythonArgs + @(
+            (Join-Path $bundle 'tools/patch_fireos_root_adb.py'),
+            '--adb', $adbPath, '--serial', $serial, '--inspect-json', '--ota-block-only'
+        )) 'Could not inspect FireOS slots for Amazon OTA blocking'
+        $otaBlockInfo = $inspectRaw | ConvertFrom-Json
+        if ($otaBlockInfo.status -eq 'ok') {
+            if ($otaBlockInfo.board -and $otaBlockInfo.board -ne $board) {
+                throw 'OTA-blocker inspection board differs from the recovery board.'
+            }
+            $otaBlockMode = 'overlay'
+        } elseif ($otaBlockInfo.status -eq 'needs_gpt_upgrade') {
+            $otaBlockMode = 'needs_gpt_upgrade'
+            Write-Host 'This Doebrite still has a legacy shared-slot GPT. Mode 2 will install the expanded bootchain GPT first; after poweroff, re-enter Fastboot and run Mode 2 once more to apply the Amazon OTA blocker.' -ForegroundColor Yellow
+        } elseif ($otaBlockInfo.status -eq 'needs_reboot') {
+            $rebootMsg = if ($otaBlockInfo.message) { $otaBlockInfo.message } else { 'Doebrite GPT was upgraded in this recovery session. Power-cycle into Fastboot and start a fresh RAM recovery session before continuing.' }
+            throw $rebootMsg
+        } elseif ($otaBlockInfo.status -in @('no_stock_ota', 'unsupported_boot')) {
+            $otaBlockMode = 'fallback_bootchain_only'
+            $reasonMsg = if ($otaBlockInfo.message) { $otaBlockInfo.message } else { 'no Stock FireOS OTA services detected' }
+            Write-Host "Skipping Amazon OTA boot overlay ($reasonMsg). Mode 2 will install the bootchain patch only." -ForegroundColor Yellow
+        } else {
+            $errMsg = if ($otaBlockInfo.message) { $otaBlockInfo.message } else { "Unexpected OTA-blocker inspection status: $($otaBlockInfo.status)" }
+            throw $errMsg
+        }
     }
 
     $step = 'Backup selection'
@@ -735,10 +826,30 @@ try {
         $fullBackupPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($fullBackupPath)
         if (Test-Path -LiteralPath $fullBackupPath) { throw 'The backup destination already exists. Choose a new directory for each backup.' }
     }
-    if ($BootchainOnly) {
+    if ($BootchainOnly -and $otaBlockMode -eq 'overlay') {
+        $backupPath = Join-Path $bundle ('private-backups/ota-block-' + [guid]::NewGuid().ToString('N'))
+        $otaTarget = $otaBlockInfo.target_slot.ToUpperInvariant()
+        $blockedList = if (@($otaBlockInfo.blocked_ota_files).Count -gt 0) { (@($otaBlockInfo.blocked_ota_files) -join ', ') } else { 'otad/ace_otad/update_engine' }
+        Write-Host "Recovery $recVer, active slot $($active.ToUpperInvariant()). Board: $board. Target slot: $otaTarget."
+        if ($otaBlockInfo.fingerprint) { Write-Host "Detected FireOS on slot ${otaTarget}: $($otaBlockInfo.fingerprint)" }
+        Write-Host $otaBlockInfo.reason
+        Write-Host 'Mode: Bootchain patch + Stock FireOS Amazon OTA blocker (no Root-ADB; SELinux stays Enforcing).'
+        Write-Host "Blocked Amazon OTA service files (RAM overlay in boot_$($otaBlockInfo.target_slot)): $blockedList."
+        Write-Host 'System and Userdata will not be modified.'
+        Write-Host "Device-specific backups and logs: $backupPath. Keep this directory private."
+        Write-Host 'Original state is backed up before writing and automatically rolled back on failure.'
+        if ((Read-Host 'Type YES to install Bootchain + Amazon OTA blocker, or anything else to cancel') -ine 'YES') { throw 'Cancelled.' }
+    } elseif ($BootchainOnly) {
         $backupPath = Join-Path $bundle ('private-backups/bootchain-' + [guid]::NewGuid().ToString('N'))
         Write-Host "Recovery $recVer, active slot $($active.ToUpperInvariant()). Board: $board."
-        Write-Host 'Mode: Bootchain only.'
+        if ($otaBlockMode -eq 'needs_gpt_upgrade') {
+            Write-Host 'Mode: Bootchain GPT upgrade (step 1 of 2; rerun Mode 2 after poweroff to apply Amazon OTA blocker).'
+        } elseif ($otaBlockMode -eq 'fallback_bootchain_only') {
+            Write-Host 'Mode: Bootchain only (Amazon OTA overlay skipped: no eligible Stock FireOS slot detected).'
+        } else {
+            Write-Host 'Mode: Bootchain only (Amazon OTA blocking disabled).'
+            Write-Host 'WARNING: Amazon OTA updates are NOT blocked by this run. Block Amazon updates externally (e.g. router/firewall) to prevent Stock FireOS OTAs from overwriting brhgptpl_0.' -ForegroundColor Yellow
+        }
         Write-Host 'Boot/System partitions, active slot selection, and Userdata will NOT be modified.'
         Write-Host "Device-specific backups and logs: $backupPath. Keep this directory private."
         Write-Host 'Original state is backed up before writing and automatically rolled back on failure.'
@@ -751,8 +862,18 @@ try {
         if ($rootAdbInfo.fingerprint) { Write-Host "Detected FireOS on slot ${rootTarget}: $($rootAdbInfo.fingerprint)" }
         Write-Host $rootAdbInfo.reason
         Write-Host "Mode: Bootchain + FireOS Root-ADB ($transportDesc)."
+        if ($blockOtaResolved) {
+            if (@($rootAdbInfo.blocked_ota_files).Count -gt 0) {
+                $blockedList = (@($rootAdbInfo.blocked_ota_files) -join ', ')
+                Write-Host "Amazon OTA blocking: ENABLED ($blockedList)."
+            } else {
+                Write-Host "Amazon OTA blocking: PARTIAL (WARNING: no Stock FireOS OTA service files were found on slot ${rootTarget}; only defensive stop triggers will be added)." -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host 'Amazon OTA blocking: DISABLED (WARNING: Amazon OTAs can overwrite the bootchain patch and Root-ADB unless you block Amazon update servers externally).' -ForegroundColor Yellow
+        }
         Write-Host "Authorized host ADB public key: $rootAdbPublicKey (ADB key authentication stays enabled; SELinux stays Enforcing)."
-        Write-Host "System and Userdata will not be modified."
+        Write-Host "The System and Userdata partitions are not reflashed; on first boot, Root-ADB persistently adds the authorized host public key to /data/misc/adb/adb_keys."
         Write-Host "Device-specific backups and logs: $backupPath. Keep this directory private."
         Write-Host "Original state is backed up before writing and automatically rolled back on failure."
         if ((Read-Host 'Type YES to install Bootchain + FireOS Root-ADB, or anything else to cancel') -ine 'YES') { throw 'Cancelled.' }
@@ -764,6 +885,7 @@ try {
         Write-Host 'On failure, the prior bootchain, target-slot Boot/System data, and previous slot selection will be restored.'
         Write-Host 'Boot retry counters and newly written EchoMuse Wi-Fi/ADB settings will not be reset.'
         Write-Host "Files from $Images will overwrite Boot and System in slot $target. That slot will then be activated."
+        Write-Host 'NOTE: Mode 1 flashes your supplied boot.img/system.img unchanged and does NOT add an Amazon OTA blocker. If you are flashing Stock-FireOS-based images, you are responsible for blocking Amazon updates yourself.' -ForegroundColor Yellow
         if ((Read-Host 'Type YES to flash, or anything else to cancel') -ine 'YES') { throw 'Cancelled.' }
     }
     $step = 'Boot patch'
@@ -779,10 +901,29 @@ try {
     if ($board -eq 'crumpet') {
         Ensure-Keystone
         $donorCachePath = Ensure-DonorBootchain
-    } elseif (-not $BootchainOnly) {
+    } elseif (-not $BootchainOnly -or $otaBlockMode -eq 'overlay') {
         Ensure-Keystone
     }
-    if ($BootchainOnly) {
+    if ($BootchainOnly -and $otaBlockMode -eq 'overlay') {
+        $step = 'Bootchain patch + FireOS Amazon OTA blocker installation'
+        $otaArgs = $pythonArgs + @(
+            (Join-Path $bundle 'tools/patch_fireos_root_adb.py'),
+            '--adb', $adbPath, '--serial', $serial,
+            '--ota-block-only',
+            '--expect-active-slot', $active,
+            '--expect-target-slot', $otaBlockInfo.target_slot,
+            '--work', $backupPath,
+            '--execute', '--yes'
+        )
+        if ($donorCachePath) { $otaArgs += @('--donor-dir', $donorCachePath) }
+        & $pythonPath @otaArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Bootchain + Amazon OTA blocker installation failed. Check the rollback message above and events.jsonl in $backupPath. Keep RAM recovery powered if rollback is incomplete."
+        }
+        Write-Host "Bootchain patch and Stock FireOS Amazon OTA blocker are written and flash-verified on slot $($otaBlockInfo.target_slot.ToUpperInvariant()) (active on next boot)."
+        Write-Host 'System and Userdata were not modified, and writable NAND filesystems are unmounted.'
+        Write-Host 'Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.' -ForegroundColor Green
+    } elseif ($BootchainOnly) {
         $step = 'Bootchain patch installation'
         if ($board -eq 'doebrite') {
             $bootchainArgs = $pythonArgs + @(
@@ -806,14 +947,18 @@ try {
         $step = 'Finish and poweroff'
         $finishArgs = $pythonArgs + @(
             (Join-Path $bundle 'tools/finish_install.py'),
-            '--adb', $adbPath, '--serial', $serial, '--readonly'
+            '--adb', $adbPath, '--serial', $serial
         )
         & $pythonPath @finishArgs
         if ($LASTEXITCODE -ne 0) {
             throw 'Bootchain patch succeeded, but unmount/poweroff failed. Check RAM recovery before disconnecting power.'
         }
         Write-Host 'Bootchain patch is installed and verified. Boot/System slots were not modified and writable NAND filesystems are unmounted.'
-        Write-Host 'Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.' -ForegroundColor Green
+        if ($otaBlockMode -eq 'needs_gpt_upgrade') {
+            Write-Host 'Poweroff was requested and RAM recovery disconnected USB. Next step for Amazon OTA blocking: unplug power, hold the Action button while reconnecting power (Fastboot), and run Mode 2 once more.' -ForegroundColor Yellow
+        } else {
+            Write-Host 'Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.' -ForegroundColor Green
+        }
     } elseif ($RootAdb) {
         $step = 'Bootchain patch + FireOS Root-ADB installation'
         $rootAdbArgs = $pythonArgs + @(
@@ -827,13 +972,21 @@ try {
         )
         if ($donorCachePath) { $rootAdbArgs += @('--donor-dir', $donorCachePath) }
         if ($UsbOnly) { $rootAdbArgs += '--usb-only' }
+        if (-not $blockOtaResolved) { $rootAdbArgs += '--no-block-ota' }
         & $pythonPath @rootAdbArgs
         if ($LASTEXITCODE -ne 0) {
             throw "FireOS Root-ADB installation failed. Check the rollback message above and events.jsonl in $backupPath. Keep RAM recovery powered if rollback is incomplete."
         }
         $transportDesc = if ($UsbOnly) { 'USB' } else { 'USB + WLAN (tcp/5555)' }
-        Write-Host "Bootchain patch and FireOS Root-ADB ($transportDesc) are installed and verified on slot $($rootAdbInfo.target_slot.ToUpperInvariant())."
-        Write-Host 'System and Userdata were not modified, and writable NAND filesystems are unmounted.'
+        $otaStatus = if (-not $blockOtaResolved) {
+            'Amazon OTA blocking disabled'
+        } elseif (@($rootAdbInfo.blocked_ota_files).Count -gt 0) {
+            'Amazon OTA blocker written to boot overlay'
+        } else {
+            'Amazon OTA blocking partial (no Stock OTA service files found; defensive stops only)'
+        }
+        Write-Host "Bootchain patch and FireOS Root-ADB ($transportDesc; $otaStatus) are written and flash-verified on slot $($rootAdbInfo.target_slot.ToUpperInvariant())."
+        Write-Host 'The System and Userdata partitions were not reflashed (first boot adds your authorized key to /data/misc/adb/adb_keys), and writable NAND filesystems are unmounted.'
         Write-Host 'Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.' -ForegroundColor Green
     } else {
         $step = "Installation with rollback protection in slot $target"
@@ -848,6 +1001,7 @@ try {
             throw "Installation failed. Check the rollback message above and transaction.json in $backupPath. Keep RAM recovery powered if rollback is incomplete."
         }
         Write-Host "Slot $target is installed and active. Writes are complete and writable NAND filesystems are unmounted."
+        Write-Host 'Reminder: Mode 1 does not add an Amazon OTA blocker (relevant only if your custom images are Stock-FireOS-based).' -ForegroundColor Yellow
         Write-Host 'Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.' -ForegroundColor Green
     }
 } catch {

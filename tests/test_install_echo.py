@@ -35,12 +35,24 @@ class TestInstallCrumpetWizard(unittest.TestCase):
             wizard.validate_mode_flags(parser.parse_args(["--root-adb", "--images", "/tmp"]))
         with self.assertRaisesRegex(RuntimeError, "only be used together"):
             wizard.validate_mode_flags(parser.parse_args(["--usb-only"]))
+        with self.assertRaisesRegex(RuntimeError, "cannot be combined"):
+            wizard.validate_mode_flags(parser.parse_args(["--bootchain-only", "--block-ota", "--no-block-ota"]))
+        with self.assertRaisesRegex(RuntimeError, "only be used together"):
+            wizard.validate_mode_flags(parser.parse_args(["--block-ota"]))
+        with self.assertRaisesRegex(RuntimeError, "only be used together"):
+            wizard.validate_mode_flags(parser.parse_args(["--no-block-ota"]))
+        with self.assertRaisesRegex(RuntimeError, "only be used together"):
+            wizard.validate_mode_flags(parser.parse_args(["--backup-only", "--block-ota"]))
 
         wizard.validate_mode_flags(parser.parse_args(["--backup-only"]))
         wizard.validate_mode_flags(parser.parse_args(["--backup-only", "--privacy-backup", "--backup-dir", "/tmp/bkp"]))
         wizard.validate_mode_flags(parser.parse_args(["--bootchain-only"]))
+        wizard.validate_mode_flags(parser.parse_args(["--bootchain-only", "--block-ota"]))
+        wizard.validate_mode_flags(parser.parse_args(["--bootchain-only", "--no-block-ota"]))
         wizard.validate_mode_flags(parser.parse_args(["--root-adb", "--usb-only"]))
-        wizard.validate_mode_flags(parser.parse_args(["--root-adb", "--config", "echomuse-install.json"]))
+        wizard.validate_mode_flags(parser.parse_args(["--root-adb", "--block-ota"]))
+        wizard.validate_mode_flags(parser.parse_args(["--root-adb", "--no-block-ota"]))
+        wizard.validate_mode_flags(parser.parse_args(["--root-adb", "--config", "install.json"]))
 
     def test_parse_adb_devices(self):
         listing = (
@@ -57,7 +69,7 @@ class TestInstallCrumpetWizard(unittest.TestCase):
     def test_resolve_config_adb_public_key(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg = root / "echomuse-install.json"
+            cfg = root / "install.json"
             cfg.write_text(json.dumps({"write_data": False, "adb": {"public_key_file": ""}}))
             self.assertIsNone(wizard.resolve_config_adb_public_key(cfg))
 
@@ -100,7 +112,7 @@ class TestInstallCrumpetWizard(unittest.TestCase):
                 p = fake_bundle / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(b"stub")
-            (fake_bundle / "echomuse-install.json").write_text('{"write_data":false,"adb":{"public_key_file":""}}')
+            (fake_bundle / "install.json").write_text('{"write_data":false,"adb":{"public_key_file":""}}')
 
             def fake_run_checked(cmd, desc):
                 if "-c" in cmd:
@@ -117,7 +129,10 @@ class TestInstallCrumpetWizard(unittest.TestCase):
                 wizard.run_wizard(parser.parse_args(["--backup-only", "--check-only"]), bundle=fake_bundle)
                 wizard.run_wizard(parser.parse_args(["--backup-only", "--privacy-backup", "--check-only"]), bundle=fake_bundle)
                 wizard.run_wizard(parser.parse_args(["--bootchain-only", "--check-only"]), bundle=fake_bundle)
+                wizard.run_wizard(parser.parse_args(["--bootchain-only", "--block-ota", "--check-only"]), bundle=fake_bundle)
+                wizard.run_wizard(parser.parse_args(["--bootchain-only", "--no-block-ota", "--check-only"]), bundle=fake_bundle)
                 wizard.run_wizard(parser.parse_args(["--root-adb", "--check-only"]), bundle=fake_bundle)
+                wizard.run_wizard(parser.parse_args(["--root-adb", "--no-block-ota", "--check-only"]), bundle=fake_bundle)
                 wizard.run_wizard(parser.parse_args(["--root-adb", "--usb-only", "--check-only"]), bundle=fake_bundle)
 
     def test_backup_only_fastboot_fallback_when_lk_unsupported(self):
@@ -243,6 +258,146 @@ class TestInstallCrumpetWizard(unittest.TestCase):
         ps1 = (ROOT / "tools" / "Install-Echo.ps1").read_text(encoding="utf-8")
         self.assertIn("Authorize this PC for USB and WiFi root ADB? Enter/Y = use or create its ADB key, N = skip", ps1)
         self.assertIn("if ($keyChoice -match '^(|y|yes)$')", ps1)
+
+    def test_ota_prompt_default_yes_and_double_confirm_on_decline(self):
+        for mode2 in (True, False):
+            with self.subTest(mode2=mode2, case="default_enter"):
+                with patch("builtins.input", side_effect=[""]):
+                    self.assertTrue(wizard.prompt_block_amazon_ota(mode2=mode2))
+            with self.subTest(mode2=mode2, case="explicit_y"):
+                with patch("builtins.input", side_effect=["y"]):
+                    self.assertTrue(wizard.prompt_block_amazon_ota(mode2=mode2))
+            with self.subTest(mode2=mode2, case="decline_then_enter_re_enables"):
+                with patch("builtins.input", side_effect=["n", ""]):
+                    self.assertTrue(wizard.prompt_block_amazon_ota(mode2=mode2))
+            with self.subTest(mode2=mode2, case="decline_then_explicit_y_allows_unblocked"):
+                with patch("builtins.input", side_effect=["n", "y"]):
+                    self.assertFalse(wizard.prompt_block_amazon_ota(mode2=mode2))
+
+        ps1 = (ROOT / "tools" / "Install-Echo.ps1").read_text(encoding="utf-8")
+        self.assertIn("[switch]$BlockOta", ps1)
+        self.assertIn("[switch]$NoBlockOta", ps1)
+        self.assertIn("function Confirm-BlockAmazonOta", ps1)
+        self.assertIn("--ota-block-only", ps1)
+        self.assertIn("--no-block-ota", ps1)
+        self.assertIn("Mode 1 flashes your supplied boot.img/system.img unchanged and does NOT add an Amazon OTA blocker", ps1)
+
+    def test_mode2_ota_overlay_and_needs_gpt_upgrade_and_fallback(self):
+        for case, inspect_payload, expect_tool in (
+            (
+                "overlay",
+                {
+                    "status": "ok",
+                    "board": "doebrite",
+                    "active_slot": "a",
+                    "target_slot": "b",
+                    "switch_slot": True,
+                    "reason": "matching stock",
+                    "fingerprint": "NS6561/7777N",
+                    "blocked_ota_files": ["system/etc/init/init.ace.otad.rc"],
+                },
+                "patch_fireos_root_adb.py",
+            ),
+            (
+                "needs_gpt_upgrade",
+                {
+                    "status": "needs_gpt_upgrade",
+                    "board": "doebrite",
+                    "message": "legacy shared-slot GPT",
+                },
+                "doebrite_bootchain.py",
+            ),
+            (
+                "fallback_bootchain_only",
+                {
+                    "status": "no_stock_ota",
+                    "board": "doebrite",
+                    "message": "no Stock FireOS OTA service files found",
+                },
+                "doebrite_bootchain.py",
+            ),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                fake_bundle = Path(td) / "bundle"
+                for rel in (*wizard.REQUIRED_BUNDLE_FILES, wizard.INITRAMFS_ASSET):
+                    p = fake_bundle / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"stub")
+
+                ran_cmds = []
+
+                def fake_run_checked(cmd, desc, input_text=None):
+                    if "-c" in cmd:
+                        return "3.11.0"
+                    if "version" in cmd:
+                        return "Android Debug Bridge version 1.0.41"
+                    if "--check-assets" in cmd:
+                        return "Root-ADB assets verified (1 adbd profile(s))"
+                    if "devices" in cmd:
+                        return "List of devices attached\n0123456789ABCDEF\trecovery\n"
+                    if "getprop ro.product.device" in cmd:
+                        return "doebrite"
+                    if "test -x /sbin/crumpet-rollback-mtd" in cmd:
+                        return ""
+                    if "/sbin/crumpet-active-slot.sh" in cmd:
+                        return "a"
+                    if "--inspect-json" in cmd:
+                        self.assertIn("--ota-block-only", cmd)
+                        return json.dumps(inspect_payload)
+                    raise AssertionError(f"Unexpected run_checked command: {cmd}")
+
+                class FakeProc:
+                    def __init__(self, stdout=""):
+                        self.returncode = 0
+                        self.stdout = stdout
+
+                def fake_subprocess_run(cmd, *a, **kw):
+                    ran_cmds.append(cmd)
+                    if "getprop ro.echo.recovery" in cmd:
+                        return FakeProc(stdout="1.0.2")
+                    return FakeProc()
+
+                parser = wizard.build_parser()
+                argv = ["--bootchain-only", "--block-ota"]
+                # Inputs: backup choice = "n", final confirm = "YES"
+                with patch.object(wizard, "find_python", return_value=sys.executable), \
+                        patch.object(wizard, "find_adb", return_value="/usr/bin/adb"), \
+                        patch.object(wizard, "run_checked", side_effect=fake_run_checked), \
+                        patch.object(wizard, "ensure_python_packages", side_effect=lambda py, *a, **kw: py) as pkg_mock, \
+                        patch.object(wizard.subprocess, "run", side_effect=fake_subprocess_run), \
+                        patch("builtins.input", side_effect=["n", "YES"]):
+                    wizard.run_wizard(parser.parse_args(argv), bundle=fake_bundle)
+
+                tool_cmds = [cmd for cmd in ran_cmds if any(expect_tool in str(x) for x in cmd)]
+                self.assertEqual(len(tool_cmds), 1, ran_cmds)
+                if case == "overlay":
+                    self.assertIn("--ota-block-only", tool_cmds[0])
+                    self.assertTrue(pkg_mock.called)
+                else:
+                    self.assertFalse(pkg_mock.called)
+                    finish_cmds = [cmd for cmd in ran_cmds if any("finish_install.py" in str(x) for x in cmd)]
+                    self.assertEqual(len(finish_cmds), 1, ran_cmds)
+                    # Mode 2 boots writable RAM recovery, so finish_install.py MUST NOT receive --readonly
+                    self.assertNotIn("--readonly", finish_cmds[0])
+
+        # Verify Install-Echo.ps1 also omits --readonly on Mode 2 finish_install.py, handles needs_reboot,
+        # and discloses /data/misc/adb/adb_keys ONLY in Mode 3 (never in Mode 2 OTA-only).
+        ps1 = (ROOT / "tools" / "Install-Echo.ps1").read_text(encoding="utf-8")
+        py_wiz = (ROOT / "tools" / "install_echo.py").read_text(encoding="utf-8")
+        self.assertIn("status -eq 'needs_reboot'", ps1)
+        # Only Mode 0 ($BackupOnly: build_echo_fastboot, backup_device, finish_install) should pass --readonly
+        self.assertEqual(ps1.count("'--readonly'"), 3)
+        mode2_overlay_ps1 = ps1.split("if ($BootchainOnly -and $otaBlockMode -eq 'overlay') {", 1)[1].split("} elseif ($BootchainOnly) {", 1)[0]
+        mode2_section = ps1.split("elseif ($BootchainOnly) {", 2)[-1].split("elseif ($RootAdb)", 1)[0]
+        mode3_ps1 = ps1.split("} elseif ($RootAdb) {", 3)[-1].split("\n    } else {", 1)[0]
+        self.assertNotIn("--readonly", mode2_section)
+        self.assertNotIn("adb_keys", mode2_overlay_ps1)
+        self.assertIn("adb_keys", mode3_ps1)
+
+        mode2_overlay_py = py_wiz.split('if args.bootchain_only and ota_block_mode == "overlay":', 1)[1].split("elif args.bootchain_only:", 1)[0]
+        mode3_py = py_wiz.split("elif args.root_adb:", 2)[-1].split("\n        else:", 1)[0]
+        self.assertNotIn("adb_keys", mode2_overlay_py)
+        self.assertIn("adb_keys", mode3_py)
 
 
 if __name__ == "__main__":

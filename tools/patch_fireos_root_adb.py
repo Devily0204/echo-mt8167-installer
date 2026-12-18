@@ -38,7 +38,45 @@ REQUIRED_SYSTEM_FILES = (
     "init.mt8167.usb.rc",
 )
 
+OTA_ONLY_REQUIRED_SYSTEM_FILES = (
+    "init.rc",
+    "sepolicy",
+)
+
+OTA_MT8516_RC = "init.mt8516.rc"
+
+OTA_RC_SERVICE_MAP = (
+    ("system/etc/init/init.ace.otad.rc", "ace_otad"),
+    ("system/etc/init/on_demand_update_engine.rc", "update_engine"),
+    (OTA_MT8516_RC, "otad"),
+)
+
+OTA_RC_STUBS = (
+    "system/etc/init/init.ace.otad.rc",
+    "system/etc/init/on_demand_update_engine.rc",
+)
+
+OPTIONAL_OTA_FILES = tuple(rel for rel, _ in OTA_RC_SERVICE_MAP)
+
 USB_STUB = b"# Configured by /sbin/root-adb/init.root-adb.rc\n"
+
+OTA_BLOCK_RC_SNIPPET = (
+    "\n"
+    "# Defense-in-depth: stop Amazon OTA daemons if triggered indirectly.\n"
+    "on boot\n"
+    "    stop otad\n"
+    "    stop ace_otad\n"
+    "    stop update_engine\n"
+    "\n"
+    "on property:init.svc.otad=running\n"
+    "    stop otad\n"
+    "\n"
+    "on property:init.svc.ace_otad=running\n"
+    "    stop ace_otad\n"
+    "\n"
+    "on property:init.svc.update_engine=running\n"
+    "    stop update_engine\n"
+)
 
 INIT_SCRIPT = b"""#!/bin/busybox sh
 set -eu
@@ -94,6 +132,7 @@ set -eu
 BB=/bin/busybox
 if ! (cd /newroot && "$BB" sha256sum -c /root-adb/checksums); then
     echo ROOT_ADB_SYSTEM_PROFILE_MISMATCH
+    echo "ROOT_ADB_SYSTEM_PROFILE_MISMATCH: checksum verification failed; RAM overlay skipped" >/dev/kmsg 2>/dev/null || true
     exit 0
 fi
 "$BB" mkdir /root-adb-sbin-original
@@ -101,20 +140,31 @@ fi
 "$BB" mount -t ramfs -o mode=0755,nodev ramfs /newroot/sbin
 "$BB" cp -a /root-adb-sbin-original/. /newroot/sbin/
 "$BB" mkdir -m 0700 /newroot/sbin/root-adb
-"$BB" cp /bin/busybox /newroot/sbin/root-adb/busybox
-"$BB" chmod 0755 /newroot/sbin/root-adb/busybox
-"$BB" cp /root-adb/adbd-root /newroot/sbin/adbd
-for name in seed-adb.sh host-adb.pub init.root-adb.rc init.rc sepolicy init.usb.rc init.mt8167.usb.rc; do
-    [ ! -f "/root-adb/$name" ] || "$BB" cp -p "/root-adb/$name" /newroot/sbin/root-adb/
+if [ -f /root-adb/seed-adb.sh ]; then
+    "$BB" cp /bin/busybox /newroot/sbin/root-adb/busybox
+    "$BB" chmod 0755 /newroot/sbin/root-adb/busybox
+fi
+if [ -f /root-adb/adbd-root ]; then
+    "$BB" cp /root-adb/adbd-root /newroot/sbin/adbd
+fi
+for src in /root-adb/*; do
+    [ -f "$src" ] || continue
+    name=${src#/root-adb/}
+    case "$name" in
+        install-overlay.sh|checksums|overlays|adbd-root) continue ;;
+    esac
+    "$BB" cp -p "$src" "/newroot/sbin/root-adb/$name"
 done
-for name in init.rc sepolicy init.usb.rc init.mt8167.usb.rc; do
-    [ -f "/root-adb/$name" ] || continue
-    mode=$("$BB" stat -c %a "/newroot/$name")
-    owner=$("$BB" stat -c %u:%g "/newroot/$name")
-    "$BB" chmod "$mode" "/newroot/sbin/root-adb/$name"
-    "$BB" chown "$owner" "/newroot/sbin/root-adb/$name"
-    "$BB" mount -o bind "/newroot/sbin/root-adb/$name" "/newroot/$name"
-done
+while IFS=' ' read -r src dst; do
+    [ -n "$src" ] || continue
+    [ -f "/newroot/sbin/root-adb/$src" ] || continue
+    [ -f "/newroot/$dst" ] || continue
+    mode=$("$BB" stat -c %a "/newroot/$dst")
+    owner=$("$BB" stat -c %u:%g "/newroot/$dst")
+    "$BB" chmod "$mode" "/newroot/sbin/root-adb/$src"
+    "$BB" chown "$owner" "/newroot/sbin/root-adb/$src"
+    "$BB" mount -o bind "/newroot/sbin/root-adb/$src" "/newroot/$dst"
+done < /root-adb/overlays
 echo ROOT_ADB_RAM_OVERLAY_READY
 """
 
@@ -143,10 +193,104 @@ echo ROOT_ADB_HOST_KEY_READY
 /system/bin/setprop crp.root_adb.keys_ready 1
 """
 
+ALLOW_ADB_WIFI_SH = b"""#!/sbin/root-adb/busybox sh
+set -u
+# Stock FireOS firewall.sh sets INPUT/OUTPUT policy to DROP and only opens
+# tcp/5555 when persist.sys.usb.config contains 'adb' (which user builds strip).
+# Scope strictly to wlan0 so p2p OOBE AP / Thread interfaces stay closed.
+LOG=/system/bin/log
+log_err() {
+    [ -x "$LOG" ] && "$LOG" -p e -t RootADB "$1" 2>/dev/null || true
+    echo "ROOT_ADB_FIREWALL: $1" >/dev/kmsg 2>/dev/null || true
+}
+for bin in /system/bin/iptables /system/bin/ip6tables; do
+    if [ ! -x "$bin" ]; then
+        log_err "missing executable $bin"
+        continue
+    fi
+    if ! "$bin" -C INPUT -i wlan0 -p tcp --dport 5555 -j ACCEPT 2>/dev/null; then
+        "$bin" -I INPUT 1 -i wlan0 -p tcp --dport 5555 -j ACCEPT || log_err "failed INPUT tcp/5555 rule via $bin"
+    fi
+    if ! "$bin" -C OUTPUT -o wlan0 -p tcp --sport 5555 -j ACCEPT 2>/dev/null; then
+        "$bin" -I OUTPUT 1 -o wlan0 -p tcp --sport 5555 -j ACCEPT || log_err "failed OUTPUT tcp/5555 rule via $bin"
+    fi
+done
+"""
 
-def _make_init_root_adb_rc(enable_wlan: bool) -> bytes:
-    tcp_port = "5555" if enable_wlan else "-1"
+WLAN_ADB_FIREWALL_RC_SNIPPET = (
+    "\n"
+    "# Open tcp/5555 in Stock FireOS iptables/ip6tables after def_firewall applies DROP.\n"
+    "on property:sys.boot_completed=1\n"
+    "    exec u:r:su:s0 root root -- /sbin/root-adb/busybox sh /sbin/root-adb/allow-adb-wifi.sh\n"
+    "\n"
+    "on property:init.svc.def_firewall=stopped\n"
+    "    exec u:r:su:s0 root root -- /sbin/root-adb/busybox sh /sbin/root-adb/allow-adb-wifi.sh\n"
+    "\n"
+    "on property:init.svc.en_p2p_firewall=stopped\n"
+    "    exec u:r:su:s0 root root -- /sbin/root-adb/busybox sh /sbin/root-adb/allow-adb-wifi.sh\n"
+)
+
+
+def disable_service_in_rc(raw: bytes, service_name: str) -> Optional[bytes]:
+    """Comment out any `service <service_name> ...` section in an Android init .rc file,
+    preserving all unrelated services, actions, and comments.
+
+    Returns the patched bytes if at least one matching service block was disabled,
+    or None if no active matching service block was present.
+    """
+    out: list[bytes] = []
+    in_target = False
+    changed = False
+    section_re = re.compile(rb"^[ \t]*(?:service|on|import)(?:[ \t\r\n]|$)")
+    target_re = re.compile(
+        rb"^[ \t]*service[ \t]+" + re.escape(service_name.encode("ascii")) + rb"(?:[ \t\r\n]|$)"
+    )
+    for line in raw.splitlines(keepends=True):
+        stripped = line.strip()
+        if not in_target:
+            if target_re.match(line):
+                in_target = True
+                changed = True
+                out.append(b"# [ota-blocker] " + line)
+            else:
+                out.append(line)
+            continue
+
+        if section_re.match(line):
+            in_target = False
+            if target_re.match(line):
+                in_target = True
+                changed = True
+                out.append(b"# [ota-blocker] " + line)
+            else:
+                out.append(line)
+        elif stripped == b"" or stripped.startswith(b"#"):
+            out.append(line)
+        elif line[:1] in (b" ", b"\t"):
+            out.append(b"# [ota-blocker] " + line)
+        else:
+            in_target = False
+            out.append(line)
+    if not changed:
+        return None
+    return b"".join(out)
+
+
+def disable_otad_in_rc(raw: bytes) -> Optional[bytes]:
+    """Comment out any `service otad ...` section in an Android init .rc file."""
+    return disable_service_in_rc(raw, "otad")
+
+
+def _make_init_ota_block_rc() -> bytes:
     return (
+        "# Echo MT8167 Amazon OTA blocker (RAM overlay only; system/userdata untouched)\n"
+        + OTA_BLOCK_RC_SNIPPET.lstrip("\n")
+    ).encode("ascii")
+
+
+def _make_init_root_adb_rc(enable_wlan: bool, block_ota: bool = True) -> bytes:
+    tcp_port = "5555" if enable_wlan else "-1"
+    body = (
         "service adbd /sbin/adbd --root_seclabel=u:r:su:s0 --device_banner=device\n"
         "    class core\n"
         "    user root\n"
@@ -184,7 +328,12 @@ def _make_init_root_adb_rc(enable_wlan: bool) -> bytes:
         "on property:sys.usb.ffs.ready=1\n"
         "    write /sys/class/android_usb/android0/enable 1\n"
         "    setprop sys.usb.state adb\n"
-    ).encode("ascii")
+    )
+    if enable_wlan:
+        body += WLAN_ADB_FIREWALL_RC_SNIPPET
+    if block_ota:
+        body += OTA_BLOCK_RC_SNIPPET
+    return body.encode("ascii")
 
 
 def sha(data: bytes) -> str:
@@ -249,69 +398,208 @@ def patch_adbd(original: bytes, manifest: Dict[str, Any]) -> Tuple[bytes, str]:
     raise ValueError(f"Unsupported sbin/adbd binary (sha256={src_hash}); refusing unqualified binary patch")
 
 
+_BOOT_KERNEL_ADDR = 0x40008000
+_BOOT_RAMDISK_ADDR = 0x44000000
+_BOOT_TAGS_ADDR = 0x4E000000
+_BOOT_PAGE_SIZE = 2048
+_MTK_HDR_SIZE = 512
+_MTK_MAGIC = 0x58881688
+_ZIMAGE_MAGIC = 0x016F2818
+_KERNEL_MIN_SIZE = 4096
+_KERNEL_MAX_SIZE = 0x01000000
+
+
+def _validate_arm_zimage(payload: bytes, label: str) -> None:
+    """Validate ARM zImage header fields (magic, start=0, realistic end<=len)."""
+    if len(payload) < _KERNEL_MIN_SIZE:
+        raise ValueError(
+            f"{label} is too small to be a valid ARM zImage ({len(payload)} bytes; min {_KERNEL_MIN_SIZE})"
+        )
+    magic, z_start, z_end = struct.unpack_from("<3I", payload, 0x24)
+    if magic != _ZIMAGE_MAGIC:
+        raise ValueError(f"{label} is missing ARM zImage magic 0x016F2818")
+    if z_start != 0 or not (_KERNEL_MIN_SIZE <= z_end <= len(payload)):
+        raise ValueError(
+            f"{label} has invalid ARM zImage bounds (start=0x{z_start:x}, end=0x{z_end:x}, len=0x{len(payload):x})"
+        )
+
+
+def _validate_android_boot_image(
+    image: bytes,
+    *,
+    generated: bool = False,
+    label: str = "Source boot partition",
+) -> Tuple[int, int, int]:
+    """Validate an Android MTK boot image against Crumpet/Doebrite loader invariants.
+
+    Returns ``(page, k_size, r_size)`` on success; raises ``ValueError`` otherwise.
+    """
+    if len(image) < 4096 or image[:8] != b"ANDROID!":
+        raise ValueError(f"{label} does not start with ANDROID! header")
+    k_size, k_addr, r_size, r_addr, s_size, _s_addr, t_addr, page, dt_size = struct.unpack_from(
+        "<9I", image, 8
+    )
+    if page != _BOOT_PAGE_SIZE:
+        raise ValueError(f"{label} has unsupported page size ({page}; expected {_BOOT_PAGE_SIZE})")
+    if s_size != 0:
+        raise ValueError(f"{label} has unsupported nonzero second_size ({s_size})")
+    if dt_size != 0:
+        raise ValueError(f"{label} has unsupported nonzero dt_size ({dt_size})")
+    if (k_addr, r_addr, t_addr) != (_BOOT_KERNEL_ADDR, _BOOT_RAMDISK_ADDR, _BOOT_TAGS_ADDR):
+        raise ValueError(
+            f"{label} has unsupported load addresses "
+            f"(kernel=0x{k_addr:08x}, ramdisk=0x{r_addr:08x}, tags=0x{t_addr:08x})"
+        )
+    if k_size <= _MTK_HDR_SIZE or k_size > _KERNEL_MAX_SIZE or page + k_size > len(image):
+        raise ValueError(f"{label} has invalid kernel_size ({k_size})")
+    mtk_magic, mtk_payload_size = struct.unpack_from("<2I", image, page)
+    if mtk_magic != _MTK_MAGIC:
+        raise ValueError(f"{label} kernel is missing MTK 0x58881688 header")
+    expected_payload = k_size - _MTK_HDR_SIZE
+    if mtk_payload_size != expected_payload or mtk_payload_size < _KERNEL_MIN_SIZE:
+        raise ValueError(
+            f"{label} kernel MTK payload size mismatch "
+            f"(header={mtk_payload_size}, expected={expected_payload})"
+        )
+    _validate_arm_zimage(image[page + _MTK_HDR_SIZE:page + k_size], f"{label} kernel")
+    if generated:
+        align = lambda n: ((n + page - 1) // page) * page
+        if r_size == 0 or r_size > RAMDISK_MAX_SIZE:
+            raise ValueError(f"{label} has invalid ramdisk_size ({r_size})")
+        expected_len = page + align(k_size) + align(r_size)
+        if len(image) != expected_len or len(image) > BOOT_MAX_SIZE:
+            raise ValueError(
+                f"{label} size mismatch (actual={len(image)}, expected={expected_len}, max={BOOT_MAX_SIZE})"
+            )
+        ramdisk_off = page + align(k_size)
+        if image[ramdisk_off:ramdisk_off + 3] != b"\x1f\x8b\x08":
+            raise ValueError(f"{label} ramdisk is missing gzip header")
+    return page, k_size, r_size
+
+
 def build_root_adb_boot_image(
     source_boot: bytes,
     system_files: Dict[str, bytes],
-    host_adb_pub: bytes,
+    host_adb_pub: Optional[bytes] = None,
     *,
     enable_wlan: bool = True,
+    block_ota: bool = True,
+    ota_only: bool = False,
     assets_dir: Path = ASSETS_DIR,
 ) -> Tuple[bytes, Dict[str, Any]]:
+    if ota_only and not block_ota:
+        raise ValueError("ota_only=True requires block_ota=True")
+
     manifest, shim, busybox = load_assets(assets_dir)
-    pub_key = validate_adb_public_key(host_adb_pub)
-    for req in REQUIRED_SYSTEM_FILES:
+    pub_key: Optional[bytes] = None
+    if ota_only:
+        required_files = OTA_ONLY_REQUIRED_SYSTEM_FILES
+    else:
+        if host_adb_pub is None:
+            raise ValueError("host_adb_pub is required unless ota_only=True")
+        pub_key = validate_adb_public_key(host_adb_pub)
+        required_files = REQUIRED_SYSTEM_FILES
+
+    for req in required_files:
         if req not in system_files:
             raise ValueError(f"Missing required system file: {req}")
 
-    if len(source_boot) < 4096 or source_boot[:8] != b"ANDROID!":
-        raise ValueError("Source boot partition does not start with ANDROID! header")
-    (k_size,) = struct.unpack_from("<I", source_boot, 8)
-    (page,) = struct.unpack_from("<I", source_boot, 36)
-    if page != 2048 or k_size < 512 or page + k_size > len(source_boot):
-        raise ValueError(f"Unsupported Android boot geometry (page={page}, kernel_size={k_size})")
-    if source_boot[page:page + 4] != bytes.fromhex("88168858"):
-        raise ValueError("Source boot kernel is missing MTK 0x58881688 header")
+    page, k_size, _ = _validate_android_boot_image(source_boot, generated=False, label="Source boot partition")
 
     already_shimmed = False
-    if k_size > 512 + 4096:
-        prior = bytearray(source_boot[page + 512:page + 512 + len(shim)])
-        if len(prior) == len(shim):
-            prior[0x2C:0x30] = shim[0x2C:0x30]
-            if bytes(prior) == shim:
-                already_shimmed = True
-    kernel = source_boot[page + 512 + (4096 if already_shimmed else 0):page + k_size]
+    raw_kernel_region = source_boot[page + _MTK_HDR_SIZE:page + k_size]
+    if len(raw_kernel_region) >= len(shim):
+        prior = bytearray(raw_kernel_region[:len(shim)])
+        prior[0x2C:0x30] = shim[0x2C:0x30]
+        if bytes(prior) == shim:
+            already_shimmed = True
+    if already_shimmed:
+        if len(raw_kernel_region) <= 4096:
+            raise ValueError("Source boot kernel contains only the slot-entry shim without an underlying kernel")
+        kernel = raw_kernel_region[4096:]
+    else:
+        kernel = raw_kernel_region
+    _validate_arm_zimage(kernel, "Underlying source kernel payload")
 
     wrapped = bytearray(shim.ljust(4096, b"\0") + kernel)
     struct.pack_into("<I", wrapped, 0x2C, len(wrapped))
-    mtk = bytearray(source_boot[page:page + 512])
+    mtk = bytearray(source_boot[page:page + _MTK_HDR_SIZE])
     struct.pack_into("<I", mtk, 4, len(wrapped))
     kernel_section = bytes(mtk) + bytes(wrapped)
 
-    patched_adbd, adbd_profile = patch_adbd(system_files["sbin/adbd"], manifest)
-    patched_sepolicy = sepolicy_patch.patch_sepolicy(system_files["sepolicy"])
+    ota_overlays: list[Tuple[str, str, bytes]] = []
+    if block_ota:
+        for rel, svc_name in OTA_RC_SERVICE_MAP:
+            if rel in system_files:
+                patched_rc = disable_service_in_rc(system_files[rel], svc_name)
+                if patched_rc is not None:
+                    ota_overlays.append((f"ota-{Path(rel).name}", rel, patched_rc))
+
+    if ota_only and not ota_overlays:
+        raise ValueError("No Stock FireOS OTA service files found in system image")
+
+    patched_adbd: Optional[bytes] = None
+    adbd_profile: Optional[str] = None
+    if not ota_only:
+        patched_adbd, adbd_profile = patch_adbd(system_files["sbin/adbd"], manifest)
+
+    patched_sepolicy = sepolicy_patch.patch_sepolicy(
+        system_files["sepolicy"],
+        allow_su_transition=(not ota_only),
+    )
     original_init_rc = system_files["init.rc"]
-    if b"init.root-adb.rc" in original_init_rc:
-        raise ValueError("system init.rc already imports init.root-adb.rc")
-    overlay_init_rc = original_init_rc + b"\nimport /sbin/root-adb/init.root-adb.rc\n"
+    import_rc_name = "init.ota-block.rc" if ota_only else "init.root-adb.rc"
+    if b"init.root-adb.rc" in original_init_rc or b"init.ota-block.rc" in original_init_rc:
+        raise ValueError(f"system init.rc already imports {import_rc_name}")
+    overlay_init_rc = original_init_rc + f"\nimport /sbin/root-adb/{import_rc_name}\n".encode("ascii")
+
+    checked_files: list[str] = list(required_files)
+    for _, dst, _ in ota_overlays:
+        if dst not in checked_files:
+            checked_files.append(dst)
 
     checksums = "".join(
-        f"{sha(system_files[name])}  {name}\n" for name in REQUIRED_SYSTEM_FILES
+        f"{sha(system_files[name])}  {name}\n" for name in checked_files
     ).encode("ascii")
 
-    files = {
-        "root-adb/adbd-root": (patched_adbd, 0o100750),
+    overlay_pairs: list[Tuple[str, str]] = [
+        ("init.rc", "init.rc"),
+        ("sepolicy", "sepolicy"),
+    ]
+    files: Dict[str, Tuple[bytes, int]] = {
         "root-adb/sepolicy": (patched_sepolicy, 0o100600),
         "root-adb/init.rc": (overlay_init_rc, 0o100640),
-        "root-adb/init.root-adb.rc": (_make_init_root_adb_rc(enable_wlan), 0o100600),
-        "root-adb/host-adb.pub": (pub_key, 0o100600),
         "root-adb/install-overlay.sh": (INSTALL_OVERLAY_SH, 0o100700),
-        "root-adb/seed-adb.sh": (SEED_ADB_SH, 0o100700),
         "bin/busybox": (busybox, 0o100755),
-        "root-adb/init.usb.rc": (USB_STUB, 0o100640),
-        "root-adb/init.mt8167.usb.rc": (USB_STUB, 0o100640),
         "root-adb/checksums": (checksums, 0o100600),
         "init": (INIT_SCRIPT, 0o100755),
     }
+
+    if ota_only:
+        files["root-adb/init.ota-block.rc"] = (_make_init_ota_block_rc(), 0o100600)
+    else:
+        assert patched_adbd is not None and pub_key is not None
+        files["root-adb/adbd-root"] = (patched_adbd, 0o100750)
+        files["root-adb/init.root-adb.rc"] = (_make_init_root_adb_rc(enable_wlan, block_ota=block_ota), 0o100600)
+        files["root-adb/host-adb.pub"] = (pub_key, 0o100600)
+        files["root-adb/seed-adb.sh"] = (SEED_ADB_SH, 0o100700)
+        if enable_wlan:
+            files["root-adb/allow-adb-wifi.sh"] = (ALLOW_ADB_WIFI_SH, 0o100700)
+        files["root-adb/init.usb.rc"] = (USB_STUB, 0o100640)
+        files["root-adb/init.mt8167.usb.rc"] = (USB_STUB, 0o100640)
+        overlay_pairs.extend([
+            ("init.usb.rc", "init.usb.rc"),
+            ("init.mt8167.usb.rc", "init.mt8167.usb.rc"),
+        ])
+
+    for src_name, dst_rel, data in ota_overlays:
+        files[f"root-adb/{src_name}"] = (data, 0o100644)
+        overlay_pairs.append((src_name, dst_rel))
+
+    files["root-adb/overlays"] = (
+        "".join(f"{src} {dst}\n" for src, dst in overlay_pairs).encode("ascii"),
+        0o100600,
+    )
 
     directories = ("bin", "dev", "proc", "sys", "run", "state", "newroot", "root-adb")
     cpio = b"".join(boot_util.newc_record(d, b"", 0o40755) for d in directories)
@@ -325,7 +613,11 @@ def build_root_adb_boot_image(
     struct.pack_into("<I", image, 8, len(kernel_section))
     struct.pack_into("<I", image, 16, len(ramdisk))
     struct.pack_into("<I", image, 24, 0)
-    board_name = b"USB+WLAN-RootADB" if enable_wlan else b"USB-RootADB"
+    struct.pack_into("<I", image, 40, 0)
+    if ota_only:
+        board_name = b"OTA-Block"
+    else:
+        board_name = b"USB+WLAN-RootADB" if enable_wlan else b"USB-RootADB"
     image[48:64] = board_name.ljust(16, b"\0")
     image += kernel_section.ljust(align(len(kernel_section)), b"\0")
     image += ramdisk.ljust(align(len(ramdisk)), b"\0")
@@ -333,7 +625,9 @@ def build_root_adb_boot_image(
     result = bytes(image)
     if len(result) > BOOT_MAX_SIZE or len(ramdisk) > RAMDISK_MAX_SIZE:
         raise ValueError(f"Generated boot image exceeds limits (boot={len(result)}, ramdisk={len(ramdisk)})")
+    _validate_android_boot_image(result, generated=True, label="Generated boot image")
 
+    overlays_configured = bool(block_ota and ota_overlays)
     report = {
         "adbd_profile": adbd_profile,
         "already_shimmed_source": already_shimmed,
@@ -341,12 +635,21 @@ def build_root_adb_boot_image(
         "boot_sha256": sha(result),
         "ramdisk_bytes": len(ramdisk),
         "original_zimage_sha256": sha(kernel),
-        "source_components": {name: sha(system_files[name]) for name in REQUIRED_SYSTEM_FILES},
-        "adbd_root_sha256": sha(patched_adbd),
+        "source_components": {name: sha(system_files[name]) for name in checked_files},
+        "adbd_root_sha256": sha(patched_adbd) if patched_adbd is not None else None,
         "policy_root_sha256": sha(patched_sepolicy),
-        "host_public_key_sha256": sha(pub_key),
-        "enable_wlan": enable_wlan,
-        "root_adb_transport": ("USB and WLAN tcp/5555" if enable_wlan else "USB only") + "; authorized host key required",
+        "host_public_key_sha256": sha(pub_key) if pub_key is not None else None,
+        "enable_wlan": False if ota_only else enable_wlan,
+        "root_adb_transport": (
+            "disabled (OTA-blocker only)"
+            if ota_only
+            else ("USB and WLAN tcp/5555" if enable_wlan else "USB only") + "; authorized host key required"
+        ),
+        "ota_only": ota_only,
+        "amazon_ota_block_requested": block_ota,
+        "ota_overlays_configured": overlays_configured,
+        "ota_protection_runtime_verified": False,
+        "blocked_ota_files": [dst for _, dst, _ in ota_overlays],
         "global_selinux_enforcing": True,
         "system_volume_writes": 0,
     }
@@ -357,6 +660,8 @@ def select_target_slot(
     active: str,
     slots_info: Dict[str, Dict[str, Any]],
     requested: str = "auto",
+    *,
+    ota_only: bool = False,
 ) -> Tuple[str, bool, str]:
     if active not in ("a", "b"):
         raise ValueError(f"Invalid active slot: {active!r}")
@@ -379,15 +684,24 @@ def select_target_slot(
     if requested != "auto":
         raise ValueError(f"Unknown --slot value: {requested!r}")
 
+    if slots_info[active].get("error_kind") == "inspection_error":
+        raise ValueError(f"Could not inspect active slot {active.upper()}: {slots_info[active].get('error')}")
+
     act_ok = bool(slots_info[active]["supported"])
     inact_ok = bool(slots_info[inactive]["supported"])
     act_fp = slots_info[active].get("fingerprint")
     inact_fp = slots_info[inactive].get("fingerprint")
 
-    if act_ok and inact_ok and (
-        (act_fp and inact_fp and act_fp == inact_fp)
-        or slots_info[active].get("hashes") == slots_info[inactive].get("hashes")
-    ):
+    if act_fp and inact_fp:
+        same_build = act_fp == inact_fp
+    else:
+        same_build = (
+            not ota_only
+            and bool(slots_info[active].get("hashes"))
+            and slots_info[active].get("hashes") == slots_info[inactive].get("hashes")
+        )
+
+    if act_ok and inact_ok and same_build:
         return inactive, True, (
             f"Both slots have matching Stock FireOS; patching inactive slot {inactive.upper()} "
             f"and activating it keeps slot {active.upper()} as an untouched stock backup."
@@ -398,6 +712,13 @@ def select_target_slot(
             f"patching boot_{active} in place with rollback protection leaves slot {inactive.upper()} untouched."
         )
     if inact_ok:
+        if ota_only:
+            raise ValueError(
+                f"Active slot {active.upper()} does not contain Stock FireOS OTA services "
+                f"({slots_info[active].get('error') or slots_info[active].get('fingerprint')}); "
+                f"refusing to automatically switch to inactive slot {inactive.upper()} "
+                f"(pass --slot {inactive} explicitly if intended)."
+            )
         return inactive, True, (
             f"Inactive slot {inactive.upper()} has supported Stock FireOS while active slot {active.upper()} does not; "
             f"patching boot_{inactive} and activating slot {inactive.upper()} keeps slot {active.upper()} untouched."
@@ -438,14 +759,29 @@ class _RecoverySession:
         idme = self.exec_out(f"cat /dev/mtd/mtd{item['index']}")
         return inv, sha(idme)
 
-    def read_system_slot(self, slot: str, manifest: Dict[str, Any], fetch_bytes: bool = False) -> Dict[str, Any]:
+    def read_system_slot(
+        self,
+        slot: str,
+        manifest: Dict[str, Any],
+        fetch_bytes: bool = False,
+        ota_only: bool = False,
+    ) -> Dict[str, Any]:
         mnt = f"/tmp/crumpet-rootadb-sys-{slot}"
-        info: Dict[str, Any] = {"slot": slot, "supported": False, "fingerprint": None, "hashes": {}}
+        info: Dict[str, Any] = {
+            "slot": slot,
+            "supported": False,
+            "fingerprint": None,
+            "hashes": {},
+            "ota_files": [],
+            "error_kind": None,
+        }
+        req_files = OTA_ONLY_REQUIRED_SYSTEM_FILES if ota_only else REQUIRED_SYSTEM_FILES
         try:
             ubi_dev = self.shell(f"readlink -f /dev/crumpet/ubi/system_{slot}")
             m = re.fullmatch(r"/dev/ubi(\d+_\d+)", ubi_dev)
             if not m:
                 info["error"] = f"missing /dev/crumpet/ubi/system_{slot}"
+                info["error_kind"] = "inspection_error"
                 return info
             ubiblock = self.shell(
                 f"for p in /dev/block/ubiblock{m.group(1)} /dev/ubiblock{m.group(1)}; do "
@@ -453,6 +789,7 @@ class _RecoverySession:
             )
             if not ubiblock:
                 info["error"] = f"missing ubiblock device for system_{slot} (/dev/block/ubiblock{m.group(1)})"
+                info["error_kind"] = "inspection_error"
                 return info
             self.shell(f"mkdir -p {mnt} && mount -t squashfs -o ro {shlex.quote(ubiblock)} {mnt}")
             try:
@@ -461,25 +798,92 @@ class _RecoverySession:
                 )
                 if "=" in fp:
                     info["fingerprint"] = fp.split("=", 1)[1].strip()
+                def _read_verified(full_path: str, rel_name: str) -> Tuple[Optional[bytes], Optional[str]]:
+                    sum_out = self.shell(f"sha256sum {shlex.quote(full_path)}").split()
+                    if not sum_out or not re.fullmatch(r"[0-9a-f]{64}", sum_out[0]):
+                        info["error"] = f"could not hash {rel_name} in system_{slot}"
+                        info["error_kind"] = "inspection_error"
+                        return None, None
+                    expected_hash = sum_out[0]
+                    data = self.exec_out(f"cat {shlex.quote(full_path)}")
+                    if sha(data) != expected_hash:
+                        info["error"] = f"read verification mismatch for {rel_name} in system_{slot}"
+                        info["error_kind"] = "inspection_error"
+                        return None, None
+                    return data, expected_hash
+
+                def _probe_file(full_path: str, rel_name: str) -> Optional[str]:
+                    quoted = shlex.quote(full_path)
+                    probe = self.shell(
+                        f"if [ -f {quoted} ]; then echo present; "
+                        f"elif [ -L {quoted} ] || [ -e {quoted} ]; then echo other; "
+                        f"else err=$(ls -d {quoted} 2>&1 >/dev/null); "
+                        f"case \"$err\" in "
+                        f"*'No such file or directory'*|*'Not a directory'*) echo missing ;; "
+                        f"*) echo \"error:$err\" ;; esac; fi"
+                    ).strip()
+                    if probe in ("present", "missing", "other"):
+                        return probe
+                    info["error"] = f"could not probe {rel_name} in system_{slot}: {probe!r}"
+                    info["error_kind"] = "inspection_error"
+                    return None
+
                 files: Dict[str, bytes] = {}
-                for rel in REQUIRED_SYSTEM_FILES:
+                for rel in req_files:
                     full = f"{mnt}/{rel}"
-                    exists = self.shell(f"[ -f {shlex.quote(full)} ] && echo ok || echo missing")
-                    if exists != "ok":
-                        info["error"] = f"missing {rel} in system_{slot}"
+                    state = _probe_file(full, rel)
+                    if state is None:
                         return info
-                    if fetch_bytes or rel == "sbin/adbd":
-                        data = self.exec_out(f"cat {shlex.quote(full)}")
+                    if state != "present":
+                        info["error"] = f"missing {rel} in system_{slot}"
+                        info["error_kind"] = "not_stock"
+                        return info
+                    if fetch_bytes or (not ota_only and rel == "sbin/adbd"):
+                        data, digest = _read_verified(full, rel)
+                        if data is None or digest is None:
+                            return info
                         files[rel] = data
-                        info["hashes"][rel] = sha(data)
+                        info["hashes"][rel] = digest
                     else:
-                        info["hashes"][rel] = self.shell(f"sha256sum {shlex.quote(full)}").split()[0]
-                try:
-                    _, adbd_profile = patch_adbd(files["sbin/adbd"], manifest)
-                except ValueError as err:
-                    info["error"] = str(err)
-                    return info
-                info["adbd_profile"] = adbd_profile
+                        sum_out = self.shell(f"sha256sum {shlex.quote(full)}").split()
+                        if not sum_out or not re.fullmatch(r"[0-9a-f]{64}", sum_out[0]):
+                            info["error"] = f"could not hash {rel} in system_{slot}"
+                            info["error_kind"] = "inspection_error"
+                            return info
+                        info["hashes"][rel] = sum_out[0]
+
+                ota_files: list[str] = []
+                for rel, svc_name in OTA_RC_SERVICE_MAP:
+                    full = f"{mnt}/{rel}"
+                    state = _probe_file(full, rel)
+                    if state is None:
+                        return info
+                    if state != "present":
+                        continue
+                    data, digest = _read_verified(full, rel)
+                    if data is None or digest is None:
+                        return info
+                    if disable_service_in_rc(data, svc_name) is None:
+                        continue
+                    ota_files.append(rel)
+                    info["hashes"][rel] = digest
+                    if fetch_bytes:
+                        files[rel] = data
+                info["ota_files"] = ota_files
+
+                if ota_only:
+                    if not ota_files:
+                        info["error"] = f"no Stock FireOS OTA service files found in system_{slot}"
+                        info["error_kind"] = "no_ota_files"
+                        return info
+                else:
+                    try:
+                        _, adbd_profile = patch_adbd(files["sbin/adbd"], manifest)
+                    except ValueError as err:
+                        info["error"] = str(err)
+                        info["error_kind"] = "not_stock"
+                        return info
+                    info["adbd_profile"] = adbd_profile
                 info["supported"] = True
                 if fetch_bytes:
                     info["files"] = files
@@ -491,6 +895,7 @@ class _RecoverySession:
                     pass
         except subprocess.SubprocessError as err:
             info["error"] = f"could not mount system_{slot}: {err}"
+            info["error_kind"] = "inspection_error"
             return info
 
 
@@ -509,7 +914,15 @@ def _check_doebrite_boot_header(sess: _RecoverySession, inventory: list[dict], s
             )
 
 
-def inspect_device(adb_path: str, serial: str, slot_choice: str = "auto", assets_dir: Path = ASSETS_DIR) -> Dict[str, Any]:
+def inspect_device(
+    adb_path: str,
+    serial: str,
+    slot_choice: str = "auto",
+    assets_dir: Path = ASSETS_DIR,
+    *,
+    ota_only: bool = False,
+    soft_status: bool = False,
+) -> Dict[str, Any]:
     manifest, _, _ = load_assets(assets_dir)
     sess = _RecoverySession(adb_path, serial)
     sess.require_recovery()
@@ -518,20 +931,65 @@ def inspect_device(adb_path: str, serial: str, slot_choice: str = "auto", assets
         import doebrite_bootchain
         boot0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
         boot0_bytes = sess.exec_out(f"cat /dev/mtd/mtd{boot0_entry['index']}")
-        if doebrite_bootchain.is_shared_gpt(boot0_bytes):
-            raise ValueError(
+        layout_state = doebrite_bootchain.classify_boot_slot_safety(boot0_bytes, sess.shell)
+        if layout_state == "shared_gpt":
+            msg = (
                 "Doebrite has a legacy shared-slot GPT (boot_b aliases boot_a in the running kernel). "
-                "Run Mode 2 (--bootchain-only), power-cycle into RAM recovery so the kernel reloads "
-                "Reboot back into RAM recovery and rerun Mode 3."
+                "Install the bootchain GPT first, power-cycle into RAM recovery so the kernel reloads "
+                "separate boot_a/boot_b partitions, and rerun."
             )
+            if soft_status:
+                return {"status": "needs_gpt_upgrade", "board": sess.board, "message": msg}
+            raise ValueError(msg)
+        if layout_state == "stale_session":
+            msg = (
+                "Doebrite GPT was upgraded from a shared-slot layout in this RAM recovery session, "
+                "so the running kernel still aliases boot_b to boot_a. Power-cycle into Fastboot "
+                "and start a fresh RAM recovery session before writing boot slots."
+            )
+            if soft_status:
+                return {"status": "needs_reboot", "board": sess.board, "message": msg}
+            raise ValueError(msg)
     active = sess.shell("/sbin/crumpet-active-slot.sh")
     if active not in ("a", "b"):
         raise ValueError(f"Invalid active slot: {active!r}")
-    slots = {s: sess.read_system_slot(s, manifest, fetch_bytes=False) for s in ("a", "b")}
-    target, switch_slot, reason = select_target_slot(active, slots, slot_choice)
+    read_kwargs = {"ota_only": True} if ota_only else {}
+    slots = {s: sess.read_system_slot(s, manifest, fetch_bytes=False, **read_kwargs) for s in ("a", "b")}
+    inspect_errors = [
+        f"slot {s.upper()}: {slots[s].get('error')}"
+        for s in ("a", "b")
+        if slots[s].get("error_kind") == "inspection_error"
+    ]
+    if inspect_errors:
+        raise ValueError("System slot inspection failed (" + "; ".join(inspect_errors) + ")")
+    try:
+        target, switch_slot, reason = select_target_slot(active, slots, slot_choice, ota_only=ota_only)
+    except ValueError as err:
+        if soft_status:
+            return {
+                "status": "no_stock_ota" if ota_only else "unsupported",
+                "board": sess.board,
+                "active_slot": active,
+                "slots": slots,
+                "message": str(err),
+            }
+        raise
     if sess.board == "doebrite":
-        _check_doebrite_boot_header(sess, inventory, target)
+        try:
+            _check_doebrite_boot_header(sess, inventory, target)
+        except ValueError as err:
+            if soft_status:
+                return {
+                    "status": "unsupported_boot",
+                    "board": sess.board,
+                    "active_slot": active,
+                    "target_slot": target,
+                    "slots": slots,
+                    "message": str(err),
+                }
+            raise
     return {
+        "status": "ok",
         "active_slot": active,
         "target_slot": target,
         "switch_slot": switch_slot,
@@ -539,6 +997,8 @@ def inspect_device(adb_path: str, serial: str, slot_choice: str = "auto", assets
         "board": sess.board,
         "fingerprint": slots[target].get("fingerprint"),
         "adbd_profile": slots[target].get("adbd_profile"),
+        "blocked_ota_files": slots[target].get("ota_files", []),
+        "ota_only": ota_only,
         "slots": slots,
     }
 
@@ -626,8 +1086,13 @@ def _best_effort_event(log_path: Path, kind: str, **values: Any) -> None:
 
 def install_live(args: argparse.Namespace) -> None:
     manifest, _, _ = load_assets(ASSETS_DIR)
-    pub_key = validate_adb_public_key(args.adb_public_key.read_bytes())
-    enable_wlan = not bool(args.usb_only)
+    ota_only = bool(getattr(args, "ota_block_only", False))
+    block_ota = not bool(getattr(args, "no_block_ota", False))
+    if ota_only and not block_ota:
+        raise ValueError("--ota-block-only cannot be combined with --no-block-ota")
+    pub_key = None if ota_only else validate_adb_public_key(args.adb_public_key.read_bytes())
+    enable_wlan = False if ota_only else (not bool(args.usb_only))
+    mode_label = "OTA-blocker" if ota_only else "Root-ADB"
 
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
@@ -661,27 +1126,42 @@ def install_live(args: argparse.Namespace) -> None:
     sess.shell(f"mkdir -p {remote_dir} && chmod 0700 {remote_dir}")
 
     try:
-        slots = {s: sess.read_system_slot(s, manifest, fetch_bytes=False) for s in ("a", "b")}
-        target, switch_slot, reason = select_target_slot(active, slots, args.slot)
+        read_kwargs = {"ota_only": True} if ota_only else {}
+        slots = {s: sess.read_system_slot(s, manifest, fetch_bytes=False, **read_kwargs) for s in ("a", "b")}
+        inspect_errors = [
+            f"slot {s.upper()}: {slots[s].get('error')}"
+            for s in ("a", "b")
+            if slots[s].get("error_kind") == "inspection_error"
+        ]
+        if inspect_errors:
+            raise ValueError("System slot inspection failed (" + "; ".join(inspect_errors) + ")")
+        target, switch_slot, reason = select_target_slot(active, slots, args.slot, ota_only=ota_only)
         expect_target = getattr(args, "expect_target_slot", None)
         if expect_target and target != expect_target:
             raise ValueError(f"Target slot changed since preview ({target} != {expect_target})")
-        event("slot-selected", active=active, target=target, switch_slot=switch_slot, reason=reason)
+        event("slot-selected", active=active, target=target, switch_slot=switch_slot, reason=reason, ota_only=ota_only)
 
         board = sess.board
         if board == "doebrite":
             import doebrite_bootchain
             boot0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
             boot0_check = sess.exec_out(f"cat /dev/mtd/mtd{boot0_entry['index']}")
-            if doebrite_bootchain.is_shared_gpt(boot0_check):
+            layout_state = doebrite_bootchain.classify_boot_slot_safety(boot0_check, sess.shell)
+            if layout_state == "shared_gpt":
                 raise ValueError(
                     "Doebrite has a legacy shared-slot GPT (boot_b aliases boot_a in the running kernel). "
-                    "Run Mode 2 (--bootchain-only), power-cycle into RAM recovery so the kernel reloads "
-                    "Reboot back into RAM recovery and rerun Mode 3."
+                    "Install the bootchain GPT first, power-cycle into RAM recovery so the kernel reloads "
+                    "separate boot_a/boot_b partitions, and rerun."
+                )
+            if layout_state == "stale_session":
+                raise ValueError(
+                    "Doebrite GPT was upgraded from a shared-slot layout in this RAM recovery session, "
+                    "so the running kernel still aliases boot_b to boot_a. Power-cycle into Fastboot "
+                    "and start a fresh RAM recovery session before writing boot slots."
                 )
             _check_doebrite_boot_header(sess, inventory, target)
 
-        sys_info = sess.read_system_slot(target, manifest, fetch_bytes=True)
+        sys_info = sess.read_system_slot(target, manifest, fetch_bytes=True, **read_kwargs)
         if not sys_info["supported"]:
             raise ValueError(f"Target slot {target} became unsupported: {sys_info.get('error')}")
         system_files = sys_info["files"]
@@ -702,9 +1182,15 @@ def install_live(args: argparse.Namespace) -> None:
         event("boot-snapshot-verified", partition=f"boot_{target}", sha256=orig_boot_sha)
 
         new_boot_img, build_manifest = build_root_adb_boot_image(
-            orig_boot_bytes, system_files, pub_key, enable_wlan=enable_wlan, assets_dir=ASSETS_DIR
+            orig_boot_bytes,
+            system_files,
+            pub_key,
+            enable_wlan=enable_wlan,
+            block_ota=block_ota,
+            ota_only=ota_only,
+            assets_dir=ASSETS_DIR,
         )
-        new_boot_path = work / "root-adb-boot.img"
+        new_boot_path = work / ("ota-block-boot.img" if ota_only else "root-adb-boot.img")
         new_boot_path.write_bytes(new_boot_img)
         if board == "doebrite":
             import doebrite_bootchain
@@ -722,6 +1208,7 @@ def install_live(args: argparse.Namespace) -> None:
         block_scratch.write_bytes(bytes(BLOCK))
 
         plan_report = {
+            "mode": "ota-block-only" if ota_only else "root-adb",
             "board": board,
             "active_slot": active,
             "target_slot": target,
@@ -733,8 +1220,18 @@ def install_live(args: argparse.Namespace) -> None:
             "padded_boot_sha256": sha(padded_new_boot),
             "build": build_manifest,
         }
-        (work / "root-adb-plan.json").write_text(json.dumps(plan_report, indent=2) + "\n", encoding="utf-8")
-        event("plan-ready", target=target, switch_slot=switch_slot, transport=build_manifest["root_adb_transport"])
+        plan_name = "ota-block-plan.json" if ota_only else "root-adb-plan.json"
+        (work / plan_name).write_text(json.dumps(plan_report, indent=2) + "\n", encoding="utf-8")
+        event(
+            "plan-ready",
+            target=target,
+            switch_slot=switch_slot,
+            transport=build_manifest["root_adb_transport"],
+            amazon_ota_block_requested=block_ota,
+            ota_overlays_configured=build_manifest["ota_overlays_configured"],
+            ota_protection_runtime_verified=False,
+            blocked_ota_files=build_manifest["blocked_ota_files"],
+        )
 
         if not args.execute:
             return
@@ -754,9 +1251,12 @@ def install_live(args: argparse.Namespace) -> None:
         bcb_dirty = False
         orig_bcb_sha256 = None
         orig_gpt_bytes = None
+        orig_gpt_sha = None
         crumpet_bc_dirty = False
         orig_crumpet_boot0 = None
+        orig_crumpet_boot0_sha = None
         orig_crumpet_tee1 = None
+        orig_crumpet_tee1_sha = None
         boot_dirty = False
         slot_dirty = False
         powered_off = False
@@ -765,10 +1265,14 @@ def install_live(args: argparse.Namespace) -> None:
                 if board == "doebrite":
                     import doebrite_bootchain
                     mtd0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
+                    if mtd0_entry["erase_size"] != BLOCK or mtd0_entry["size"] != doebrite_bootchain.BOOT0_SIZE:
+                        raise ValueError(f"Unexpected Doebrite brhgptpl_0 geometry: {mtd0_entry}")
                     mtd0_dev = f"/dev/mtd/mtd{mtd0_entry['index']}"
                     orig_gpt_path = work / "original-brhgptpl_0.bin"
-                    orig_gpt_path.write_bytes(sess.exec_out(f"cat {mtd0_dev}"))
+                    orig_gpt_sha = copy_partition(sess.adb, mtd0_dev, mtd0_entry["size"], orig_gpt_path)
                     orig_gpt_bytes = orig_gpt_path.read_bytes()
+                    doebrite_bootchain.validate_boot0(orig_gpt_bytes)
+                    event("bootchain-snapshot-verified", partition="brhgptpl_0", sha256=orig_gpt_sha)
 
                     def _mark_gpt_dirty() -> None:
                         nonlocal gpt_dirty
@@ -795,12 +1299,31 @@ def install_live(args: argparse.Namespace) -> None:
                         on_before_gpt_write=_mark_gpt_dirty,
                     ))
                 else:
+                    from firmware_profile import REQUIRED_PARTITIONS
                     mtd0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
                     tee1_entry = next(p for p in inventory if p["name"] == "tee1")
-                    orig_crumpet_boot0 = sess.exec_out(f"cat /dev/mtd/mtd{mtd0_entry['index']}")
-                    orig_crumpet_tee1 = sess.exec_out(f"cat /dev/mtd/mtd{tee1_entry['index']}")
-                    (work / "original-brhgptpl_0.bin").write_bytes(orig_crumpet_boot0)
-                    (work / "original-tee1.bin").write_bytes(orig_crumpet_tee1)
+                    exp_boot0_size = REQUIRED_PARTITIONS["brhgptpl_0"][1]
+                    exp_tee1_size = REQUIRED_PARTITIONS["tee1"][1]
+                    if (mtd0_entry["erase_size"] != BLOCK or mtd0_entry["size"] != exp_boot0_size
+                            or tee1_entry["erase_size"] != BLOCK or tee1_entry["size"] != exp_tee1_size):
+                        raise ValueError(
+                            f"Unexpected Crumpet bootchain geometry: brhgptpl_0={mtd0_entry}, tee1={tee1_entry}"
+                        )
+                    orig_boot0_path = work / "original-brhgptpl_0.bin"
+                    orig_tee1_path = work / "original-tee1.bin"
+                    orig_crumpet_boot0_sha = copy_partition(
+                        sess.adb, f"/dev/mtd/mtd{mtd0_entry['index']}", mtd0_entry["size"], orig_boot0_path
+                    )
+                    orig_crumpet_tee1_sha = copy_partition(
+                        sess.adb, f"/dev/mtd/mtd{tee1_entry['index']}", tee1_entry["size"], orig_tee1_path
+                    )
+                    orig_crumpet_boot0 = orig_boot0_path.read_bytes()
+                    orig_crumpet_tee1 = orig_tee1_path.read_bytes()
+                    event(
+                        "bootchain-snapshot-verified",
+                        boot0_sha256=orig_crumpet_boot0_sha,
+                        tee1_sha256=orig_crumpet_tee1_sha,
+                    )
 
                     def _mark_crumpet_bc_dirty() -> None:
                         nonlocal crumpet_bc_dirty
@@ -874,17 +1397,19 @@ def install_live(args: argparse.Namespace) -> None:
                     rb_errors.append(f"boot_{target}: {rb_err}")
             if gpt_dirty and orig_gpt_bytes is not None:
                 try:
+                    if not orig_gpt_sha or sha(orig_gpt_bytes) != orig_gpt_sha:
+                        raise ValueError("Doebrite GPT rollback snapshot SHA-256 mismatch")
                     bind()
                     mtd0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
                     mtd0_dev = f"/dev/mtd/mtd{mtd0_entry['index']}"
                     gpt_src = work / "restore-brhgptpl_0.bin"
                     gpt_src.write_bytes(orig_gpt_bytes)
-                    _upload_verified(sess, gpt_src, f"{remote_dir}/restore-gpt.bin", sha(orig_gpt_bytes))
+                    _upload_verified(sess, gpt_src, f"{remote_dir}/restore-gpt.bin", orig_gpt_sha)
                     sess.shell(f"{mtd_helper_remote} write {mtd0_dev} 0 {remote_dir}/restore-gpt.bin")
                     sess.shell(f"{mtd_helper_remote} read {mtd0_dev} 0 {len(orig_gpt_bytes)} {remote_dir}/restore-gpt-rb.bin")
-                    if sess.shell("sha256sum " + shlex.quote(f"{remote_dir}/restore-gpt-rb.bin")).split()[0] != sha(orig_gpt_bytes):
+                    if sess.shell("sha256sum " + shlex.quote(f"{remote_dir}/restore-gpt-rb.bin")).split()[0] != orig_gpt_sha:
                         raise RuntimeError("GPT rollback readback mismatch")
-                    event("rollback-gpt-verified", sha256=sha(orig_gpt_bytes))
+                    event("rollback-gpt-verified", sha256=orig_gpt_sha)
                 except BaseException as rb_err:
                     rb_errors.append(f"brhgptpl_0: {rb_err}")
             if bcb_dirty:
@@ -916,6 +1441,9 @@ def install_live(args: argparse.Namespace) -> None:
                     rb_errors.append(f"bcb: {rb_err}")
             if crumpet_bc_dirty and orig_crumpet_boot0 is not None and orig_crumpet_tee1 is not None:
                 try:
+                    if (not orig_crumpet_boot0_sha or sha(orig_crumpet_boot0) != orig_crumpet_boot0_sha
+                            or not orig_crumpet_tee1_sha or sha(orig_crumpet_tee1) != orig_crumpet_tee1_sha):
+                        raise ValueError("Crumpet bootchain rollback snapshot SHA-256 mismatch")
                     mtd0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
                     tee1_entry = next(p for p in inventory if p["name"] == "tee1")
                     _write_mtd_blocks(
@@ -927,19 +1455,28 @@ def install_live(args: argparse.Namespace) -> None:
                         None, orig_crumpet_tee1, block_scratch, remote_dir, bind, event,
                     )
                     event("rollback-bootchain-verified",
-                          boot0_sha256=sha(orig_crumpet_boot0), tee1_sha256=sha(orig_crumpet_tee1))
+                          boot0_sha256=orig_crumpet_boot0_sha, tee1_sha256=orig_crumpet_tee1_sha)
                 except BaseException as rb_err:
                     rb_errors.append(f"bootchain: {rb_err}")
             if rb_errors:
                 raise RuntimeError(
-                    f"Root-ADB installation failed ({err}) and ROLLBACK INCOMPLETE ({'; '.join(rb_errors)}). "
+                    f"{mode_label} installation failed ({err}) and ROLLBACK INCOMPLETE ({'; '.join(rb_errors)}). "
                     f"Keep RAM recovery powered!"
                 ) from err
             raise RuntimeError(
-                f"Root-ADB installation failed ({err}). Original boot_{target} and slot {active.upper()} were restored."
+                f"{mode_label} installation failed ({err}). Original boot_{target} and slot {active.upper()} were restored."
             ) from err
 
-        event("root-adb-complete", target=target, switch_slot=switch_slot, transport=build_manifest["root_adb_transport"])
+        event(
+            "ota-block-complete" if ota_only else "root-adb-complete",
+            target=target,
+            switch_slot=switch_slot,
+            transport=build_manifest["root_adb_transport"],
+            amazon_ota_block_requested=block_ota,
+            ota_overlays_configured=build_manifest["ota_overlays_configured"],
+            ota_protection_runtime_verified=False,
+            blocked_ota_files=build_manifest["blocked_ota_files"],
+        )
     finally:
         try:
             sess.shell(
@@ -960,16 +1497,23 @@ def main() -> None:
     parser.add_argument("--expect-active-slot", choices=("a", "b"))
     parser.add_argument("--expect-target-slot", choices=("a", "b"), help="abort if target selection differs from the confirmed preview")
     parser.add_argument("--usb-only", action="store_true", help="disable WLAN tcp/5555 (default: USB + WLAN tcp/5555)")
+    parser.add_argument("--no-block-ota", action="store_true", help="do not block Stock FireOS Amazon OTA services in the boot RAM overlay")
+    parser.add_argument("--ota-block-only", action="store_true", help="install only the Stock FireOS Amazon OTA blocker RAM overlay (no Root-ADB)")
     parser.add_argument("--donor-dir", type=Path, help="directory containing verified NS6548 donor files")
     parser.add_argument("--donor-ota", type=Path, help="local Fire OS 6.5.4.8 (NS6548/3252) OTA file")
     parser.add_argument("--download-donor", action="store_true")
     parser.add_argument("--skip-bootchain", action="store_true", help="skip install_bootchain --ensure step")
     parser.add_argument("--no-poweroff", action="store_true", help="skip unmount/poweroff after writing")
-    parser.add_argument("--check-assets", action="store_true", help="validate bundled Root-ADB assets (and optional --adb-public-key) offline")
+    parser.add_argument("--check-assets", action="store_true", help="validate bundled Root-ADB/OTA-blocker assets (and optional --adb-public-key) offline")
     parser.add_argument("--inspect-json", action="store_true", help="inspect connected recovery slots and print JSON summary")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args()
+
+    if args.ota_block_only and args.no_block_ota:
+        parser.error("--ota-block-only cannot be combined with --no-block-ota")
+    if args.ota_block_only and args.usb_only:
+        parser.error("--ota-block-only cannot be combined with --usb-only")
 
     if args.check_assets:
         manifest, _, _ = load_assets(ASSETS_DIR)
@@ -979,12 +1523,21 @@ def main() -> None:
         return
 
     if args.inspect_json:
-        info = inspect_device(args.adb, args.serial, args.slot, ASSETS_DIR)
+        info = inspect_device(
+            args.adb,
+            args.serial,
+            args.slot,
+            ASSETS_DIR,
+            ota_only=bool(args.ota_block_only),
+            soft_status=bool(args.ota_block_only),
+        )
         print(json.dumps(info, indent=2))
         return
 
-    if not args.work or not args.adb_public_key:
-        parser.error("--work and --adb-public-key are required")
+    if not args.work:
+        parser.error("--work is required")
+    if not args.ota_block_only and not args.adb_public_key:
+        parser.error("--adb-public-key is required unless --ota-block-only is set")
     if args.execute and not args.yes:
         parser.error("--execute requires --yes")
     install_live(args)

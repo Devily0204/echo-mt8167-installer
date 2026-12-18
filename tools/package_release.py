@@ -84,7 +84,7 @@ def package_release(
 
         for tool in HOST_TOOLS:
             shutil.copy2(REPO / "tools" / tool, pkg / "tools" / tool)
-        shutil.copy2(REPO / "tools" / "echomuse-install.example.json", pkg / "echomuse-install.json")
+        shutil.copy2(REPO / "tools" / "install.example.json", pkg / "install.json")
         shutil.copy2(REPO / "tools" / "Install-Echo.ps1", pkg / "Install-Echo.ps1")
         shutil.copy2(REPO / "tools" / "install-echo.sh", pkg / "install-echo.sh")
         try:

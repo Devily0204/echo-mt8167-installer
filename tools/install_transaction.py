@@ -219,11 +219,12 @@ class Transaction:
             import doebrite_bootchain
             boot0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
             boot0_bytes = capture(self.adb, "exec-out", f"cat /dev/mtd/mtd{boot0_entry['index']}")
-            if doebrite_bootchain.is_shared_gpt(boot0_bytes):
+            layout_state = doebrite_bootchain.classify_boot_slot_safety(boot0_bytes, self.shell)
+            if layout_state != "independent":
                 raise ValueError(
-                    "Doebrite has a legacy shared-slot GPT (boot_b aliases boot_a in the running kernel). "
-                    "Run Mode 2 (--bootchain-only), power-cycle into RAM recovery so the kernel reloads "
-                    "Reboot back into RAM recovery and rerun Mode 1."
+                    "Doebrite has a legacy or un-reloaded shared-slot GPT (boot_b aliases boot_a in the running kernel). "
+                    "Run Mode 2 (--bootchain-only), power-cycle into Fastboot so the kernel reloads separate boot_a/boot_b "
+                    "partitions in a fresh RAM recovery session, and rerun Mode 1."
                 )
         self.save(inventory=inventory, idme_sha256=identity, active=active, target=target, board=board)
         entries = []
@@ -458,6 +459,23 @@ class Transaction:
                 errors.append(label + ": " + str(error))
         target = self.report["target"]
         entries = {e["name"]: e for e in self.report["entries"]}
+        board = getattr(self, "board", None) or self.report.get("board")
+        if board == "doebrite" and "slot" in self.report["dirty"] and ("boot_" + target) in entries:
+            import doebrite_bootchain
+            boot0_entry = next(p for p in self.report["inventory"] if p["name"] == "brhgptpl_0")
+            boot0_bytes = capture(self.adb, "exec-out", f"cat /dev/mtd/mtd{boot0_entry['index']}")
+            try:
+                layout_state = doebrite_bootchain.classify_boot_slot_safety(boot0_bytes, self.shell)
+            except ValueError as err:
+                raise RuntimeError(
+                    f"Refusing Doebrite boot-slot rollback because Boot0 GPT or session state could not be verified: {err}"
+                ) from err
+            if layout_state != "independent":
+                raise RuntimeError(
+                    "Refusing Doebrite boot-slot rollback while kernel holds a stale shared-slot GPT mapping "
+                    "(boot_b aliases boot_a). Power-cycle into Fastboot and start a fresh RAM recovery session "
+                    "before running --rollback."
+                )
         order = [name for name in ("boot_" + target, "system_" + target, "tee1", "brhgptpl_0")
                  if name in entries]
         if "slot" in self.report["dirty"]:

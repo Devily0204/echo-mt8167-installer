@@ -15,9 +15,9 @@ No BROM access is required, no third-party recovery device tree is used, and **n
 ## Installer Modes
 
 0. **Backup & diagnostics only (`--backup-only` / `-BackupOnly`)** — true read-only mode (boots RAM recovery with `echo.readonly=1`, no UBI attach, zero NAND writes). Captures `fastboot getvar all`, LK version, board/IDME metadata, GPT/TEE/boot summary, and `/proc/mtd` into a shareable redacted `device-report.txt` (even if the LK build is not yet supported for RAM recovery), and lets you choose between a **Full partition backup** (all visible MTD partitions; excludes raw OOB/ECC and unexposed BBT — keep private) or a **Privacy backup** (`--privacy-backup` / `-PrivacyBackup`, saves sanitized `.sanitized.bin`/`.sanitized.dtb` copies of `idme_nand`, `tee1`, `boot_a`/`boot_b`, `recovery.dtb`, and scrubbed logs with private fields zeroed/redacted, excludes `persist` and `userdata`, and marks the folder non-restorable so it can never be flashed back).
-1. **Bootchain + Boot/System images** — flashes custom `boot.img` and `system.img` pairs (e.g. EchoMuse) into the inactive A/B slot with mandatory pre-write snapshots, automatic rollback on failure, optional Wi-Fi/ADB provisioning (`echomuse-install.json`), slot activation, and clean unmount/poweroff.
-2. **Bootchain only (`--bootchain-only` / `-BootchainOnly`)** — installs or verifies bootchain support while leaving Boot/System slots, active slot, and Userdata untouched.
-3. **Bootchain + FireOS Root-ADB (`--root-adb` / `-RootAdb`)** — enables USB + WLAN (`tcp/5555`) Root-ADB (or USB-only with `--usb-only` / `-UsbOnly`) on stock FireOS without modifying `system` or `userdata`, keeping SELinux `Enforcing` and ADB public-key auth enabled. When both slots hold matching stock FireOS, the inactive slot is configured and activated so the prior active slot remains untouched.
+1. **Bootchain + Boot/System images** — flashes custom `boot.img` and `system.img` pairs (e.g. EchoMuse) into the inactive A/B slot with mandatory pre-write snapshots, automatic rollback on failure, optional Wi-Fi/ADB provisioning (`install.json`), slot activation, and clean unmount/poweroff. Note: Mode 1 flashes supplied images unchanged and does **not** add an Amazon OTA blocker (relevant if flashing Stock-FireOS-based images).
+2. **Bootchain patch + optional FireOS Amazon OTA blocker (`--bootchain-only` / `-BootchainOnly`)** — installs or verifies bootchain support and, by default (`--block-ota` / `-BlockOta`), configures a minimal Stock FireOS Amazon OTA-blocker RAM overlay in the target boot slot (configured to disable stock `otad`/`ace_otad`/`update_engine` at boot when overlays verify, with `system`/`userdata` untouched and SELinux `Enforcing`, without enabling Root-ADB). Pass `--no-block-ota` / `-NoBlockOta` (or decline interactively) to leave Boot/System slots and active slot completely untouched.
+3. **Bootchain + FireOS Root-ADB (`--root-adb` / `-RootAdb`)** — enables USB + WLAN (`tcp/5555`, scoped to `wlan0` in FireOS `iptables`/`ip6tables`) Root-ADB (or USB-only with `--usb-only` / `-UsbOnly`) and configures the Stock FireOS Amazon OTA-blocker boot overlay by default (opt-out via `--no-block-ota` / `-NoBlockOta`), keeping SELinux `Enforcing` and ADB public-key auth enabled. The `system` and `userdata` partitions are not reflashed; on first boot, Root-ADB persistently writes the authorized host public key to `/data/misc/adb/adb_keys` (`0640`). When both slots hold matching stock FireOS, the inactive slot is configured and activated so the prior active slot remains untouched.
 
 ## Quick Start
 
@@ -27,7 +27,24 @@ Download `echo-mt8167-installer.zip` (and optionally `echo-mt8167-installer.zip.
 
 No build or manual firmware download is required: the prebuilt mini-Linux RAM recovery is already included in the ZIP, and the verified Amazon OTA components are fetched automatically on first run (and cached locally in `donor-cache/`).
 
-### 2. Connect USB & Enter Fastboot
+### 2. Configure `install.json` if needed
+
+Edit `install.json` in the extracted installer folder before running the wizard if you want to pre-configure Wi-Fi credentials or a custom ADB public key:
+
+```json
+{
+  "write_data": true,
+  "wifi": {
+    "ssid": "YourWiFiName",
+    "password": "YourWiFiPassword"
+  },
+  "adb": {
+    "public_key_file": "C:/Users/You/.android/adbkey.pub"
+  }
+}
+```
+
+### 3. Connect USB & Enter Fastboot
 
 Crumpet / Doebrite boards do not have a USB connector; solder a stripped USB data cable to the test pads on the underside of the mainboard (under the rubber base pad and bottom housing):
 
@@ -46,7 +63,7 @@ Then enter Fastboot:
 3. Press and hold the **Action button** (dot button).
 4. While holding the Action button, plug in the Echo Dot's power adapter until `0BB4:0C01` appears (on Windows, bind `0BB4:0C01` to **WinUSB** via Zadig).
 
-### 3. Run the Installer Wizard
+### 4. Run the Installer Wizard
 
 **Windows (PowerShell):**
 ```powershell

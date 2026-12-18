@@ -771,6 +771,182 @@ class BootchainChecks(unittest.TestCase):
         self.assertEqual(writes, [])
         self.assertEqual(notified, [])
 
+    def test_post_ota_leftover_tee1_block11_verified_and_strict(self):
+        import firmware_formats
+        import firmware_profile
+        import install_bootchain as installer
+        import lk_bootargs
+        import slot_loader
+
+        boot0 = make_synthetic_boot0()
+        tee1_stock = make_synthetic_tee1()
+        tee2 = make_synthetic_tee2()
+        donor = make_synthetic_donor()
+        ref = synthetic_stock_ref(boot0, tee1_stock, tee2)
+        oem_code = boot0[STOCK_REF["oem_code_offset"]:STOCK_REF["oem_code_offset"] + STOCK_REF["oem_code_size"]]
+        bridge = firmware_profile.select_firmware_bridge(0xD600)
+
+        def build_valid_fdt(*, serial="G091470502050TEST", bootargs_serial=None,
+                            include_psci=True, include_mtee=True, include_rsv=True,
+                            initrd_start=0x44000000, initrd_end=0x44000000, extra_bootargs=""):
+            ba_ser = serial if bootargs_serial is None else bootargs_serial
+            base_fdt = (
+                struct.pack(">10I", 0xD00DFEED, 56, 40, 56, 40, 17, 16, 0, 0, 16)
+                + struct.pack(">4I", 1, 0, 2, 9)
+            )
+            bootargs_str = (
+                f"androidboot.slot_suffix=_a ubi.block=1,0 root=/dev/ubiblock1_0 "
+                f"androidboot.serialno={ba_ser}{extra_bootargs}\0"
+            )
+            tree = {
+                "/": {"compatible": b"amzn,crumpet-pvt\0amzn,crumpet\0"},
+                "/chosen": {
+                    "bootargs": bootargs_str.encode("ascii"),
+                    "linux,initrd-start": struct.pack(">I", initrd_start),
+                    "linux,initrd-end": struct.pack(">I", initrd_end),
+                },
+                "/idme": {},
+                "/idme/serial": {"value": (serial + "\0").encode("ascii")},
+            }
+            if include_psci:
+                tree["/psci"] = {"compatible": b"arm,psci-0.2\0", "method": b"smc\0"}
+            if include_mtee:
+                tree["/soc"] = {}
+                tree["/soc/mtee"] = {"compatible": b"mediatek,mtee\0"}
+            dtb = bytearray(firmware_formats.serialize_fdt(base_fdt, tree))
+            if include_rsv:
+                _, total, off_struct, off_strings, off_rsv, *_ = struct.unpack_from(">10I", dtb)
+                rsv_block = installer._EXPECTED_DTB_RESERVATIONS
+                delta = len(rsv_block) - (off_struct - off_rsv)
+                dtb[off_rsv:off_struct] = rsv_block
+                struct.pack_into(">III", dtb, 4, total + delta, off_struct + delta, off_strings + delta)
+            return bytes(dtb)
+
+        valid_dtb = build_valid_fdt()
+        initrd_off = installer._find_fdt_initrd_end_offset(valid_dtb)
+        self.assertIsNotNone(initrd_off)
+
+        # Build a prepared MTK preloader ATAG block (real hardware layout)
+        mem_tag = bytearray(60 * 4)
+        struct.pack_into("<2I", mem_tag, 0, 60, 0x88610005)
+        struct.pack_into("<2I", mem_tag, 8, 1, 0xF9C0000)
+        struct.pack_into("<I", mem_tag, 0x20, 1)
+        struct.pack_into("<2Q", mem_tag, 0x28, 0x40000000, 0xF9C0000)
+        struct.pack_into("<2Q", mem_tag, 0xE0, 0x4F9C0000, 0x40000)
+        stock_atags = (
+            struct.pack("<3I", 3, 0x88610001, 0)
+            + struct.pack("<3I", 3, 0x88610002, 0)
+            + struct.pack("<2I", 2, 0x88610004)
+            + bytes(mem_tag)
+            + struct.pack("<2I", 0, 0)
+        ).ljust(lk_bootargs.SIZE, b"\0")
+        prepared_atags = lk_bootargs.prepare(stock_atags)
+
+        with patch.object(slot_loader.reader, "DONOR_SHA", hashlib.sha256(donor).hexdigest()):
+            stage_no_atags = slot_loader.build(
+                firmware=dict(
+                    dtb=valid_dtb, initrd_end_offset=initrd_off, bridge=bytes(bridge),
+                    oem=oem_code, meid=b"EchoMuseDummyID1", donor=donor,
+                    atf_size=0xD600, tee_size=0x232C00,
+                ),
+                uart=True,
+            )
+            stage_with_atags = slot_loader.build(
+                firmware=dict(
+                    dtb=valid_dtb, initrd_end_offset=initrd_off, bridge=bytes(bridge),
+                    oem=oem_code, meid=b"EchoMuseDummyID1", donor=donor,
+                    atf_size=0xD600, tee_size=0x232C00, fastboot_args=prepared_atags,
+                ),
+                uart=True,
+            )
+
+            def wrap_tee1(stage):
+                buf = bytearray(tee1_stock)
+                buf[11 * BLOCK:12 * BLOCK] = stage
+                return bytes(buf)
+
+            tee1_post_ota = wrap_tee1(stage_no_atags)
+            tee1_with_atags = wrap_tee1(stage_with_atags)
+
+            def mutate_in(base_tee1, off, val=None):
+                m = bytearray(base_tee1)
+                m[11 * BLOCK + off] = (m[11 * BLOCK + off] ^ 0xFF) if val is None else val
+                return bytes(m)
+
+            # Structural DTB negative cases (built with real slot_loader so ONLY DTB semantics differ)
+            bad_dtb_stages = []
+            for bad_dtb in (
+                build_valid_fdt(include_psci=False),
+                build_valid_fdt(include_mtee=False),
+                build_valid_fdt(include_rsv=False),
+                build_valid_fdt(bootargs_serial="MISMATCHED_SERIAL"),
+                build_valid_fdt(bootargs_serial="G091470502050TEST_EXTRA"),  # substring bypass attempt
+                build_valid_fdt(extra_bootargs=" androidboot.serialno=OTHER"),  # duplicate serialno
+                build_valid_fdt(initrd_start=0x45000000),  # unexpected initrd-start
+                build_valid_fdt(initrd_end=0x44000001),    # modified initrd-end
+            ):
+                bad_initrd = installer._find_fdt_initrd_end_offset(bad_dtb)
+                bad_stage = slot_loader.build(
+                    firmware=dict(
+                        dtb=bad_dtb, initrd_end_offset=bad_initrd, bridge=bytes(bridge),
+                        oem=oem_code, meid=b"EchoMuseDummyID1", donor=donor,
+                        atf_size=0xD600, tee_size=0x232C00,
+                    ),
+                    uart=True,
+                )
+                bad_dtb_stages.append(wrap_tee1(bad_stage))
+
+            tee1_unprepared_atags = bytearray(tee1_with_atags)
+            tee1_unprepared_atags[11 * BLOCK + 0x3B000:11 * BLOCK + 0x3B400] = stock_atags
+
+            mutated_cases = (
+                mutate_in(tee1_post_ota, 0x100),         # ARM slot_loader executable code!
+                mutate_in(tee1_post_ota, 0x1600, 0x55),  # padding inside 0x0000..0x1800
+                mutate_in(tee1_post_ota, 0x1800),        # guard
+                mutate_in(tee1_post_ota, 0x1A00),        # uart helper
+                mutate_in(tee1_post_ota, 0x2000),        # CRPNLD01 frame
+                mutate_in(tee1_post_ota, 0x2100),        # OPS table
+                mutate_in(tee1_post_ota, 0x2300),        # entry stub
+                mutate_in(tee1_post_ota, 0x2400),        # DTB magic
+                mutate_in(tee1_post_ota, 0x2450),        # DTB interior structure
+                mutate_in(tee1_post_ota, 0x14000),       # firmware bridge
+                mutate_in(tee1_post_ota, 0x15101),       # MEID
+                mutate_in(tee1_post_ota, 0x15F00, 0x55), # reserved gap
+                mutate_in(tee1_post_ota, 0x16000),       # OEM code
+                mutate_in(tee1_post_ota, 0x3B400, 0xAA), # corrupt fastboot stub in non-ATAG stage
+                bytes(tee1_unprepared_atags),            # unpatched stock ATAGs
+                mutate_in(tee1_with_atags, 0x3B004, 0x00), # corrupt ATAG magic
+                mutate_in(tee1_with_atags, 0x3B3FF, 0xFF), # non-zero padding in ATAG region
+                mutate_in(tee1_with_atags, 0x3B400),       # corrupt fastboot stub
+                mutate_in(tee1_with_atags, 0x3B414, 0x00), # non-0xFF byte after fastboot stub
+                *bad_dtb_stages,
+            )
+
+            with patch.dict(firmware_profile.STOCK_REF, ref), \
+                    patch.dict(firmware_profile.DERIVED, {"oem_code.bin": hashlib.sha256(oem_code).hexdigest()}), \
+                    patch.object(firmware_profile, "STOCK_PROFILES", []):
+                self.assertFalse(installer.is_stock_bootchain(boot0, tee1_post_ota))
+                self.assertTrue(installer.is_stock_with_leftover_block11(
+                    boot0, tee1_post_ota, expected_serial="G091470502050TEST", donor=donor))
+                self.assertTrue(installer.is_stock_with_leftover_block11(
+                    boot0, tee1_with_atags, expected_serial="G091470502050TEST", donor=donor))
+                self.assertFalse(installer.is_stock_with_leftover_block11(
+                    boot0, tee1_post_ota, expected_serial="OTHER_SERIAL", donor=donor))
+                for idx, mutated in enumerate(mutated_cases):
+                    self.assertFalse(
+                        installer.is_stock_with_leftover_block11(boot0, mutated, donor=donor),
+                        f"mutated case #{idx} unexpectedly passed",
+                    )
+                with self.assertRaises(ValueError):
+                    installer.select_stock_profile(boot0, tee1_post_ota, tee2, donor=donor, allow_patched=False)
+                prof, _ = installer.select_stock_profile(boot0, tee1_post_ota, tee2, donor=donor, allow_patched=True)
+                self.assertEqual(prof["name"], "ns6571")
+                prof_atags, _ = installer.select_stock_profile(boot0, tee1_with_atags, tee2, donor=donor, allow_patched=True)
+                self.assertEqual(prof_atags["name"], "ns6571")
+                for idx, mutated in enumerate(mutated_cases):
+                    with self.assertRaises(ValueError, msg=f"mutated case #{idx} unexpectedly selected"):
+                        installer.select_stock_profile(boot0, mutated, tee2, donor=donor, allow_patched=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,11 +211,12 @@ def _wrap_doebrite_boot(adb, shell, images, slot):
         adb + ["exec-out", f"cat /dev/mtd/mtd{boot0_entry['index']}"],
         check=True, capture_output=True, timeout=180,
     ).stdout
-    if doebrite_bootchain.is_shared_gpt(boot0_bytes):
+    layout_state = doebrite_bootchain.classify_boot_slot_safety(boot0_bytes, shell)
+    if layout_state != "independent":
         raise ValueError(
-            "Doebrite has a legacy shared-slot GPT (boot_b aliases boot_a in the running kernel). "
-            "Run Mode 2 (--bootchain-only), power-cycle into RAM recovery so the kernel reloads "
-            "Reboot back into RAM recovery and rerun Mode 1."
+            "Doebrite has a legacy or un-reloaded shared-slot GPT (boot_b aliases boot_a in the running kernel). "
+            "Run Mode 2 (--bootchain-only), power-cycle into Fastboot so the kernel reloads separate boot_a/boot_b "
+            "partitions in a fresh RAM recovery session, and rerun Mode 1."
         )
     if not doebrite_bootchain.is_gpt_64m(boot0_bytes):
         raise ValueError(

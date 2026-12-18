@@ -468,5 +468,65 @@ class TransactionChecks(unittest.TestCase):
                     resumed.restore_bcb_page()
             self.assertEqual(bad_calls, [])
 
+    def test_doebrite_rollback_refuses_stale_or_unverifiable_gpt(self):
+        import doebrite_bootchain
+        with tempfile.TemporaryDirectory() as directory:
+            t = installer.Transaction(SimpleNamespace(adb="adb", serial="test", work=Path(directory) / "transaction"))
+            t.board = "doebrite"
+            t.report.update(
+                dirty=["slot"],
+                active="a",
+                target="b",
+                board="doebrite",
+                inventory=[
+                    dict(name="brhgptpl_0", index=0),
+                    dict(name="boot_b", index=15),
+                ],
+                entries=[dict(name="boot_b", kind="mtd", file="boot_b.bin", size=4096, sha256="0" * 64)],
+            )
+            # 1. Valid independent GPT + stale session marker -> refused
+            with patch.object(t, "bind"), \
+                    patch.object(t, "validate_backups"), \
+                    patch.object(t, "helpers"), \
+                    patch.object(t, "cleanup_staging"), \
+                    patch.object(t, "unmount"), \
+                    patch.object(t, "restore_item") as restore_mock, \
+                    patch.object(installer, "capture", return_value=b"G" * 0x40000), \
+                    patch.object(doebrite_bootchain, "classify_boot_slot_safety", return_value="stale_session"):
+                with self.assertRaisesRegex(RuntimeError, "stale shared-slot GPT mapping"):
+                    t.rollback()
+            restore_mock.assert_not_called()
+
+            # 2. Empty / truncated GPT read -> MUST fail closed, never treat as independent
+            with patch.object(t, "bind"), \
+                    patch.object(t, "validate_backups"), \
+                    patch.object(t, "helpers"), \
+                    patch.object(t, "cleanup_staging"), \
+                    patch.object(t, "unmount"), \
+                    patch.object(t, "restore_item") as restore_mock2, \
+                    patch.object(installer, "capture", return_value=b""), \
+                    patch.object(t, "shell", return_value="clean"):
+                with self.assertRaisesRegex(RuntimeError, "could not be verified"):
+                    t.rollback()
+            restore_mock2.assert_not_called()
+
+            # 3. Ambiguous empty session-marker response -> MUST fail closed
+            with patch.object(t, "bind"), \
+                    patch.object(t, "validate_backups"), \
+                    patch.object(t, "helpers"), \
+                    patch.object(t, "cleanup_staging"), \
+                    patch.object(t, "unmount"), \
+                    patch.object(t, "restore_item") as restore_mock3, \
+                    patch.object(installer, "capture", return_value=b"G" * 0x40000), \
+                    patch.object(doebrite_bootchain, "validate_boot0", return_value={
+                        "partitions": {doebrite_bootchain.BOOT_B_PARTITION: (
+                            doebrite_bootchain.BOOT_B_START_LBA, doebrite_bootchain.BOOT_B_64M_END_LBA
+                        )}
+                    }), \
+                    patch.object(t, "shell", return_value=""):
+                with self.assertRaisesRegex(RuntimeError, "could not be verified"):
+                    t.rollback()
+            restore_mock3.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,7 +39,7 @@ REQUIRED_BUNDLE_FILES = (
     "assets/root-adb/slot-entry.bin",
     "assets/root-adb/busybox",
     "recovery-tools.json",
-    "echomuse-install.json",
+    "install.json",
 )
 RECOVERY_BUNDLE_CANDIDATES = ("crumpet-recovery.bin",)
 RECOVERY_BUNDLE_BY_BOARD = {
@@ -325,6 +325,45 @@ def ensure_donor_bootchain(python_path: str, args: argparse.Namespace, bundle: P
         print(f"File not found: {choice}", flush=True)
 
 
+def prompt_block_amazon_ota(mode2: bool) -> bool:
+    if mode2:
+        print("Amazon OTA protection (recommended for Stock FireOS):", flush=True)
+        print("  Blocking Amazon OTA updates installs a minimal RAM overlay in the target boot slot", flush=True)
+        print("  (disables otad/ace_otad/update_engine; System, Userdata, and SELinux Enforcing stay untouched).", flush=True)
+        prompt = "Block Amazon OTA updates on Stock FireOS? Enter/Y = block OTAs (recommended), N = keep boot slots untouched: "
+    else:
+        print("Amazon OTA protection (recommended for Stock FireOS):", flush=True)
+        print("  Blocking Amazon OTA updates configures the same boot RAM overlay to disable stock", flush=True)
+        print("  otad/ace_otad/update_engine services at boot (active once the overlay verifies on boot).", flush=True)
+        prompt = "Block Amazon OTA updates on Stock FireOS? Enter/Y = block OTAs (recommended), N = allow OTAs: "
+
+    while True:
+        choice = input(prompt).strip().lower()
+        if choice in ("", "y", "yes"):
+            return True
+        if choice in ("n", "no"):
+            break
+
+    print(
+        "WARNING: Unblocked Amazon OTA updates can overwrite the bootchain patch (brhgptpl_0), "
+        "leaving the device in a mixed bootchain state or breaking future compatibility/Root-ADB.",
+        flush=True,
+    )
+    print(
+        "Only proceed without OTA blocking if you block Amazon update servers yourself (e.g. via router/firewall).",
+        flush=True,
+    )
+    while True:
+        confirm = input(
+            "Confirm you will block Amazon updates yourself? Y = continue WITHOUT OTA blocking, Enter/N = enable OTA blocking: "
+        ).strip().lower()
+        if confirm in ("y", "yes"):
+            return False
+        if confirm in ("", "n", "no"):
+            print("Amazon OTA blocking enabled.", flush=True)
+            return True
+
+
 def validate_mode_flags(args: argparse.Namespace) -> None:
     modes = sum(bool(x) for x in (args.backup_only, args.bootchain_only, args.root_adb))
     if modes > 1:
@@ -341,12 +380,18 @@ def validate_mode_flags(args: argparse.Namespace) -> None:
         raise RuntimeError("--root-adb cannot be combined with --images.")
     if args.usb_only and not args.root_adb:
         raise RuntimeError("--usb-only can only be used together with --root-adb.")
+    if getattr(args, "block_ota", False) and getattr(args, "no_block_ota", False):
+        raise RuntimeError("--block-ota and --no-block-ota cannot be combined.")
+    if (getattr(args, "block_ota", False) or getattr(args, "no_block_ota", False)) and not (
+        args.bootchain_only or args.root_adb
+    ):
+        raise RuntimeError("--block-ota and --no-block-ota can only be used together with --bootchain-only or --root-adb.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--images", type=Path, help="Directory containing boot.img and system.img (Mode 1)")
-    parser.add_argument("--config", help="Path to echomuse-install.json, or '-' to skip JSON")
+    parser.add_argument("--config", help="Path to install.json, or '-' to skip JSON")
     parser.add_argument("--python", help="Python 3.9+ executable path")
     parser.add_argument("--adb", help="Path to adb executable")
     parser.add_argument("--libusb-dir", type=Path, help="Optional directory containing libusb library")
@@ -358,9 +403,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backup-only", action="store_true", help="Mode 0: backup + device diagnostics report only (no writes)")
     parser.add_argument("--privacy-backup", action="store_true", help="With --backup-only: exclude personal partitions (idme_nand, persist, userdata) and redact logs")
     parser.add_argument("--backup-dir", type=Path, help="With --backup-only: destination directory for the backup and diagnostics report")
-    parser.add_argument("--bootchain-only", action="store_true", help="Mode 2: install/verify bootchain patch only")
+    parser.add_argument("--bootchain-only", action="store_true", help="Mode 2: install/verify bootchain patch (with optional Stock FireOS OTA blocker)")
     parser.add_argument("--root-adb", action="store_true", help="Mode 3: install bootchain patch + FireOS Root-ADB (USB + WLAN)")
     parser.add_argument("--usb-only", action="store_true", help="With --root-adb: enable USB Root-ADB only (disable tcp/5555)")
+    parser.add_argument("--block-ota", action="store_true", help="With --bootchain-only or --root-adb: block Stock FireOS Amazon OTA updates (default)")
+    parser.add_argument("--no-block-ota", action="store_true", help="With --bootchain-only or --root-adb: do not block Stock FireOS Amazon OTA updates")
     parser.add_argument("--check-only", action="store_true", help="Validate tools, bundle files, and inputs offline")
     return parser
 
@@ -523,10 +570,10 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             print("Installation mode:", flush=True)
             print("  0 - Backup & diagnostics only (no writes to device)", flush=True)
             print("  1 - Bootchain + Boot/System images (default)", flush=True)
-            print("  2 - Bootchain only (keep existing Boot/System slots untouched)", flush=True)
+            print("  2 - Bootchain patch + optional FireOS Amazon OTA blocker", flush=True)
             print("  3 - Bootchain + FireOS Root-ADB (USB + WLAN)", flush=True)
             while True:
-                choice = input("Select mode: 0 = Backup/Info only, Enter/1 = Images, 2/B = Boot patch only, 3/R = FireOS Root-ADB, Q = Quit: ").strip().lower()
+                choice = input("Select mode: 0 = Backup/Info only, Enter/1 = Images, 2/B = Bootchain (+ OTA block), 3/R = FireOS Root-ADB, Q = Quit: ").strip().lower()
                 if choice in ("q", "quit"):
                     raise RuntimeError("Cancelled.")
                 if choice in ("0", "backup", "info", "diag"):
@@ -545,6 +592,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
         adb_key_args: List[str] = []
         root_adb_key: Optional[Path] = None
         mode0_backup_dir: Optional[Path] = None
+        block_ota = False
 
         if args.backup_only:
             if not args.privacy_backup and not args.check_only and not args.backup_dir:
@@ -578,7 +626,23 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             if mode0_backup_dir.exists():
                 raise RuntimeError("The backup destination already exists. Choose a new directory for each backup.")
         elif args.bootchain_only:
-            print("Mode: Bootchain patch only. Boot/System slots, active slot, and Userdata will not be modified.", flush=True)
+            if args.check_only:
+                block_ota = not bool(args.no_block_ota)
+            elif args.block_ota:
+                block_ota = True
+            elif args.no_block_ota:
+                block_ota = False
+            else:
+                block_ota = prompt_block_amazon_ota(mode2=True)
+            if block_ota:
+                step = "OTA-blocker assets"
+                run_checked(
+                    [python_path, str(bundle / "tools/patch_fireos_root_adb.py"), "--check-assets"],
+                    "OTA-blocker assets are invalid",
+                )
+                print("Mode: Bootchain patch + Stock FireOS Amazon OTA blocker (System and Userdata untouched).", flush=True)
+            else:
+                print("Mode: Bootchain patch only (Amazon OTA blocking disabled). Boot/System slots, active slot, and Userdata will not be modified.", flush=True)
             if args.check_only:
                 return
         elif args.root_adb:
@@ -590,7 +654,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                 root_adb_key = args.adb_public_key.resolve()
                 print(f"Using specified public ADB key: {root_adb_key}", flush=True)
             elif args.config != "-":
-                cfg_candidate = Path(args.config).expanduser() if args.config else (bundle / "echomuse-install.json")
+                cfg_candidate = Path(args.config).expanduser() if args.config else (bundle / "install.json")
                 if args.config and not cfg_candidate.is_file():
                     raise RuntimeError(f"JSON file not found: {args.config}")
                 cfg_key = resolve_config_adb_public_key(cfg_candidate)
@@ -600,8 +664,17 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             if root_adb_key:
                 check_args += ["--adb-public-key", str(root_adb_key)]
             asset_status = run_checked(check_args, "Root-ADB assets or ADB public key are invalid")
+            if args.check_only:
+                block_ota = not bool(args.no_block_ota)
+            elif args.block_ota:
+                block_ota = True
+            elif args.no_block_ota:
+                block_ota = False
+            else:
+                block_ota = prompt_block_amazon_ota(mode2=False)
             transport = "USB only" if args.usb_only else "USB + WLAN (tcp/5555)"
-            print(f"Mode: Bootchain patch + FireOS Root-ADB ({transport}). {asset_status}.", flush=True)
+            ota_desc = "Amazon OTA blocker enabled" if block_ota else "Amazon OTA blocker disabled"
+            print(f"Mode: Bootchain patch + FireOS Root-ADB ({transport}; {ota_desc}). {asset_status}.", flush=True)
             if args.check_only:
                 return
             if not root_adb_key:
@@ -621,7 +694,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                 raise RuntimeError(f"Image directory not found: {args.images}")
             args.images = args.images.resolve()
             if not args.config and not args.check_only:
-                default_cfg = bundle / "echomuse-install.json"
+                default_cfg = bundle / "install.json"
                 print(f"Press Enter to use {default_cfg}. Enter '-' to install images without data setup.", flush=True)
                 raw_cfg = input("Path to the JSON file: ").strip().strip('"').strip("'")
                 args.config = raw_cfg if raw_cfg else str(default_cfg)
@@ -810,6 +883,8 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
         target = "B" if active == "a" else "A"
 
         root_adb_info: Optional[Dict] = None
+        ota_block_info: Optional[Dict] = None
+        ota_block_mode = "disabled"
         if args.root_adb:
             step = "Inspect FireOS slots for Root-ADB"
             inspect_raw = run_checked(
@@ -819,6 +894,46 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             root_adb_info = json.loads(inspect_raw)
             if root_adb_info.get("board") not in (None, board):
                 raise RuntimeError("Root-ADB inspection board differs from the recovery board.")
+        elif args.bootchain_only and block_ota:
+            step = "Inspect FireOS slots for Amazon OTA blocker"
+            inspect_raw = run_checked(
+                [
+                    python_path, str(bundle / "tools/patch_fireos_root_adb.py"),
+                    "--adb", adb_path, "--serial", serial,
+                    "--inspect-json", "--ota-block-only",
+                ],
+                "Could not inspect FireOS slots for Amazon OTA blocking",
+            )
+            ota_block_info = json.loads(inspect_raw)
+            status = ota_block_info.get("status")
+            if status == "ok":
+                if ota_block_info.get("board") not in (None, board):
+                    raise RuntimeError("OTA-blocker inspection board differs from the recovery board.")
+                ota_block_mode = "overlay"
+            elif status == "needs_gpt_upgrade":
+                ota_block_mode = "needs_gpt_upgrade"
+                print(
+                    "This Doebrite still has a legacy shared-slot GPT. Mode 2 will install the expanded bootchain GPT first; "
+                    "after poweroff, re-enter Fastboot and run Mode 2 once more to apply the Amazon OTA blocker.",
+                    flush=True,
+                )
+            elif status == "needs_reboot":
+                raise RuntimeError(
+                    ota_block_info.get("message")
+                    or "Doebrite GPT was upgraded in this recovery session. Power-cycle into Fastboot and start a fresh RAM recovery session before continuing."
+                )
+            elif status in ("no_stock_ota", "unsupported_boot"):
+                ota_block_mode = "fallback_bootchain_only"
+                reason_msg = ota_block_info.get("message") or "no Stock FireOS OTA services detected"
+                print(
+                    f"Skipping Amazon OTA boot overlay ({reason_msg}). Mode 2 will install the bootchain patch only.",
+                    flush=True,
+                )
+            else:
+                raise RuntimeError(
+                    ota_block_info.get("message")
+                    or f"Unexpected OTA-blocker inspection status: {status!r}"
+                )
 
         step = "Backup selection"
         print("Optional full partition backup, including both slots, Userdata, and device data.", flush=True)
@@ -836,10 +951,36 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             if full_backup_path.exists():
                 raise RuntimeError("The backup destination already exists. Choose a new directory for each backup.")
 
-        if args.bootchain_only:
+        if args.bootchain_only and ota_block_mode == "overlay":
+            assert ota_block_info is not None
+            backup_path = bundle / f"private-backups/ota-block-{uuid.uuid4().hex}"
+            ota_target = str(ota_block_info["target_slot"]).upper()
+            blocked_list = ", ".join(ota_block_info.get("blocked_ota_files") or []) or "otad/ace_otad/update_engine"
+            print(f"Recovery {rec_ver}, active slot {active.upper()}. Board: {board}. Target slot: {ota_target}.", flush=True)
+            if ota_block_info.get("fingerprint"):
+                print(f"Detected FireOS on slot {ota_target}: {ota_block_info['fingerprint']}", flush=True)
+            print(ota_block_info["reason"], flush=True)
+            print("Mode: Bootchain patch + Stock FireOS Amazon OTA blocker (no Root-ADB; SELinux stays Enforcing).", flush=True)
+            print(f"Blocked Amazon OTA service files (RAM overlay in boot_{ota_block_info['target_slot']}): {blocked_list}.", flush=True)
+            print("System and Userdata will not be modified.", flush=True)
+            print(f"Device-specific backups and logs: {backup_path}. Keep this directory private.", flush=True)
+            print("Original state is backed up before writing and automatically rolled back on failure.", flush=True)
+            if input("Type YES to install Bootchain + Amazon OTA blocker, or anything else to cancel: ").strip().upper() != "YES":
+                raise RuntimeError("Cancelled.")
+        elif args.bootchain_only:
             backup_path = bundle / f"private-backups/bootchain-{uuid.uuid4().hex}"
             print(f"Recovery {rec_ver}, active slot {active.upper()}. Board: {board}.", flush=True)
-            print("Mode: Bootchain only.", flush=True)
+            if ota_block_mode == "needs_gpt_upgrade":
+                print("Mode: Bootchain GPT upgrade (step 1 of 2; rerun Mode 2 after poweroff to apply Amazon OTA blocker).", flush=True)
+            elif ota_block_mode == "fallback_bootchain_only":
+                print("Mode: Bootchain only (Amazon OTA overlay skipped: no eligible Stock FireOS slot detected).", flush=True)
+            else:
+                print("Mode: Bootchain only (Amazon OTA blocking disabled).", flush=True)
+                print(
+                    "WARNING: Amazon OTA updates are NOT blocked by this run. Block Amazon updates externally "
+                    "(e.g. router/firewall) to prevent Stock FireOS OTAs from overwriting brhgptpl_0.",
+                    flush=True,
+                )
             print("Boot/System partitions, active slot selection, and Userdata will NOT be modified.", flush=True)
             print(f"Device-specific backups and logs: {backup_path}. Keep this directory private.", flush=True)
             print("Original state is backed up before writing and automatically rolled back on failure.", flush=True)
@@ -855,8 +996,24 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                 print(f"Detected FireOS on slot {root_target}: {root_adb_info['fingerprint']}", flush=True)
             print(root_adb_info["reason"], flush=True)
             print(f"Mode: Bootchain + FireOS Root-ADB ({transport}).", flush=True)
+            if block_ota:
+                blocked_files = root_adb_info.get("blocked_ota_files") or []
+                if blocked_files:
+                    print(f"Amazon OTA blocking: ENABLED ({', '.join(blocked_files)}).", flush=True)
+                else:
+                    print(
+                        "Amazon OTA blocking: PARTIAL (WARNING: no Stock FireOS OTA service files were found on "
+                        f"slot {root_target}; only defensive stop triggers will be added).",
+                        flush=True,
+                    )
+            else:
+                print(
+                    "Amazon OTA blocking: DISABLED (WARNING: Amazon OTAs can overwrite the bootchain patch "
+                    "and Root-ADB unless you block Amazon update servers externally).",
+                    flush=True,
+                )
             print(f"Authorized host ADB public key: {root_adb_key} (ADB key authentication stays enabled; SELinux stays Enforcing).", flush=True)
-            print("System and Userdata will not be modified.", flush=True)
+            print("The System and Userdata partitions are not reflashed; on first boot, Root-ADB persistently adds the authorized host public key to /data/misc/adb/adb_keys.", flush=True)
             print(f"Device-specific backups and logs: {backup_path}. Keep this directory private.", flush=True)
             print("Original state is backed up before writing and automatically rolled back on failure.", flush=True)
             if input("Type YES to install Bootchain + FireOS Root-ADB, or anything else to cancel: ").strip().upper() != "YES":
@@ -869,6 +1026,11 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             print("On failure, the prior bootchain, target-slot Boot/System data, and previous slot selection will be restored.", flush=True)
             print("Boot retry counters and newly written EchoMuse Wi-Fi/ADB settings will not be reset.", flush=True)
             print(f"Files from {args.images} will overwrite Boot and System in slot {target}. That slot will then be activated.", flush=True)
+            print(
+                "NOTE: Mode 1 flashes your supplied boot.img/system.img unchanged and does NOT add an Amazon OTA blocker. "
+                "If you are flashing Stock-FireOS-based images, you are responsible for blocking Amazon updates yourself.",
+                flush=True,
+            )
             if input("Type YES to flash, or anything else to cancel: ").strip().upper() != "YES":
                 raise RuntimeError("Cancelled.")
 
@@ -894,11 +1056,37 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             python_path = ensure_python_packages(python_path, [("keystone", "keystone-engine")], bundle)
             donor_cache_path = ensure_donor_bootchain(python_path, args, bundle)
         else:
-            if not args.bootchain_only:
+            if not args.bootchain_only or ota_block_mode == "overlay":
                 python_path = ensure_python_packages(python_path, [("keystone", "keystone-engine")], bundle)
             donor_cache_path = None
 
-        if args.bootchain_only:
+        if args.bootchain_only and ota_block_mode == "overlay":
+            assert ota_block_info is not None
+            step = "Bootchain patch + FireOS Amazon OTA blocker installation"
+            cmd = [
+                python_path, str(bundle / "tools/patch_fireos_root_adb.py"),
+                "--adb", adb_path, "--serial", serial,
+                "--ota-block-only",
+                "--expect-active-slot", active,
+                "--expect-target-slot", str(ota_block_info["target_slot"]),
+                "--work", str(backup_path),
+                "--execute", "--yes",
+            ]
+            if donor_cache_path is not None:
+                cmd += ["--donor-dir", str(donor_cache_path)]
+            rc = subprocess.run(cmd).returncode
+            if rc != 0:
+                raise RuntimeError(
+                    f"Bootchain + Amazon OTA blocker installation failed. Check the rollback message above and events.jsonl in {backup_path}. "
+                    "Keep RAM recovery powered if rollback is incomplete."
+                )
+            print(
+                f"Bootchain patch and Stock FireOS Amazon OTA blocker are written and flash-verified on slot {str(ota_block_info['target_slot']).upper()} (active on next boot).",
+                flush=True,
+            )
+            print("System and Userdata were not modified, and writable NAND filesystems are unmounted.", flush=True)
+            print("Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.", flush=True)
+        elif args.bootchain_only:
             step = "Bootchain patch installation"
             if board == "doebrite":
                 cmd = [
@@ -923,12 +1111,20 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             step = "Finish and poweroff"
             rc = subprocess.run([
                 python_path, str(bundle / "tools/finish_install.py"),
-                "--adb", adb_path, "--serial", serial, "--readonly",
+                "--adb", adb_path, "--serial", serial,
             ]).returncode
             if rc != 0:
                 raise RuntimeError("Bootchain patch succeeded, but unmount/poweroff failed. Check RAM recovery before disconnecting power.")
             print("Bootchain patch is installed and verified. Boot/System slots were not modified and writable NAND filesystems are unmounted.", flush=True)
-            print("Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.", flush=True)
+            if ota_block_mode == "needs_gpt_upgrade":
+                print(
+                    "Poweroff was requested and RAM recovery disconnected USB. "
+                    "Next step for Amazon OTA blocking: unplug power, hold the Action button while reconnecting power "
+                    "(Fastboot), and run Mode 2 once more.",
+                    flush=True,
+                )
+            else:
+                print("Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.", flush=True)
         elif args.root_adb:
             assert root_adb_info is not None and root_adb_key is not None
             step = "Bootchain patch + FireOS Root-ADB installation"
@@ -945,6 +1141,8 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                 cmd += ["--donor-dir", str(donor_cache_path)]
             if args.usb_only:
                 cmd.append("--usb-only")
+            if not block_ota:
+                cmd.append("--no-block-ota")
             rc = subprocess.run(cmd).returncode
             if rc != 0:
                 raise RuntimeError(
@@ -952,8 +1150,17 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                     "Keep RAM recovery powered if rollback is incomplete."
                 )
             transport = "USB" if args.usb_only else "USB + WLAN (tcp/5555)"
-            print(f"Bootchain patch and FireOS Root-ADB ({transport}) are installed and verified on slot {str(root_adb_info['target_slot']).upper()}.", flush=True)
-            print("System and Userdata were not modified, and writable NAND filesystems are unmounted.", flush=True)
+            if not block_ota:
+                ota_status = "Amazon OTA blocking disabled"
+            elif root_adb_info.get("blocked_ota_files"):
+                ota_status = "Amazon OTA blocker written to boot overlay"
+            else:
+                ota_status = "Amazon OTA blocking partial (no Stock OTA service files found; defensive stops only)"
+            print(
+                f"Bootchain patch and FireOS Root-ADB ({transport}; {ota_status}) are written and flash-verified on slot {str(root_adb_info['target_slot']).upper()}.",
+                flush=True,
+            )
+            print("The System and Userdata partitions were not reflashed (first boot adds your authorized key to /data/misc/adb/adb_keys), and writable NAND filesystems are unmounted.", flush=True)
             print("Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.", flush=True)
         else:
             step = f"Installation with rollback protection in slot {target}"
@@ -974,6 +1181,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                     "Keep RAM recovery powered if rollback is incomplete."
                 )
             print(f"Slot {target} is installed and active. Writes are complete and writable NAND filesystems are unmounted.", flush=True)
+            print("Reminder: Mode 1 does not add an Amazon OTA blocker (relevant only if your custom images are Stock-FireOS-based).", flush=True)
             print("Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.", flush=True)
     except Exception as exc:
         raise WizardError(step, str(exc)) from exc
