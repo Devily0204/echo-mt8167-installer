@@ -58,6 +58,18 @@ def validate_boot_layout(image, extra=None):
             raise ValueError("GPT partition overlaps required range: " + name)
 
 
+LK_SLOT_OFFSETS = {"lk_a": 0x100000, "lk_b": 0x280000}  # lk_a preferred if both qualify
+
+
+def qualified_lk(image):
+    """Return True iff image is the qualified stock LK partition."""
+    from firmware_profile import STOCK_REF
+    body_size = STOCK_REF["lk_body_size"]
+    return (len(image) == 0x180000
+            and struct.unpack_from("<2I", image) == (0x58881688, body_size)
+            and sha(image[512:512 + body_size]) == STOCK_REF["lk_body_sha256"])
+
+
 def match_tee2_profiles(tee2):
     from firmware_profile import STOCK_REF, get_stock_profiles
     expected_size = STOCK_REF["tee2_size"]
@@ -357,14 +369,17 @@ def _extract_leftover_block11_serial(tee1, *, donor=None):
             "atf_size": atf_size,
             "tee_size": tee_size,
         }
-        if fastboot_args is not None:
-            cfg["fastboot_args"] = fastboot_args
-        try:
-            rebuilt = slot_loader.build(firmware=cfg, uart=True)
-        except (AssertionError, ValueError):
-            continue
-        if rebuilt == block11:
-            return serial_text
+        lk_offsets = LK_SLOT_OFFSETS.values() if fastboot_args is not None else (None,)
+        for lk_offset in lk_offsets:
+            if fastboot_args is not None:
+                cfg["fastboot_args"] = fastboot_args
+                cfg["lk_offset"] = lk_offset
+            try:
+                rebuilt = slot_loader.build(firmware=cfg, uart=True)
+            except (AssertionError, ValueError):
+                continue
+            if rebuilt == block11:
+                return serial_text
     return None
 
 
@@ -490,7 +505,7 @@ def apply_regions(plan, write, read, event, verify_final=lambda: None, prepare=N
 def install(args):
     import donor_ota
     from device_data import collect, load_device_data, DUMMY_MEID
-    from firmware_profile import DEFAULT_DONOR_CACHE, REQUIRED_PARTITIONS, STOCK_REF
+    from firmware_profile import DEFAULT_DONOR_CACHE, REQUIRED_PARTITIONS
     from firmware_formats import mtd_partition
     from build_bootchain import write_candidate
 
@@ -568,18 +583,24 @@ def install(args):
         if "preloader_atags" not in data:
             raise ValueError("original ATAG capture missing; start RAM recovery with the updated Fastboot bundle")
         fastboot_args = prepare(data["preloader_atags"])
-        validate_boot_layout(backups["brhgptpl_0"], {"lk_a": (0x100000, 0x180000)})
-        lk = adb("exec-out", "cat", mtd_partition(table, "lk_a", 0x180000))
-        lk_body_size = STOCK_REF["lk_body_size"]
-        if (len(lk) != 0x180000 or struct.unpack_from("<2I", lk) != (0x58881688, lk_body_size)
-                or sha(lk[512:512 + lk_body_size]) != STOCK_REF["lk_body_sha256"]):
-            raise ValueError("button Fastboot requires the qualified original LK")
-        (work / "original-lk_a.bin").write_bytes(lk)
+        validate_boot_layout(backups["brhgptpl_0"],
+                             {name: (offset, 0x180000) for name, offset in LK_SLOT_OFFSETS.items()})
+        lk_offset = None
+        for name, offset in LK_SLOT_OFFSETS.items():
+            lk = adb("exec-out", "cat", mtd_partition(table, name, 0x180000))
+            if qualified_lk(lk):
+                lk_offset = offset
+                (work / f"original-{name}.bin").write_bytes(lk)
+                event("button-fastboot-lk-slot", slot=name, offset=hex(offset))
+                break
+        if lk_offset is None:
+            raise ValueError("button Fastboot requires the qualified original LK in slot A or B")
         manifest = write_candidate(
             work / "firmware", data, tee1=backups["tee1"], fastboot_args=fastboot_args,
             donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
             donor_dir=getattr(args, "donor_dir", None),
             tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
+            lk_offset=lk_offset,
         )
     else:
         manifest = write_candidate(

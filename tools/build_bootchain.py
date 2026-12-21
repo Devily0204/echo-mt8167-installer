@@ -207,12 +207,14 @@ def inputs(device_data=None, *, donor_preloader=None, oem_code=None, stock_pvt_d
 
 
 def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_code=None, stock_pvt_dtb=None,
-          donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
+          donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00, lk_offset=None):
     config = inputs(device_data, donor_preloader=donor_preloader, oem_code=oem_code,
                     stock_pvt_dtb=stock_pvt_dtb, donor_dir=donor_dir,
                     tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size)
     if fastboot_args is not None:
         config["fastboot_args"] = fastboot_args
+    if lk_offset is not None:
+        config["lk_offset"] = lk_offset
     stage = slot_loader.build(firmware=config, uart=True)
     assert len(stage) == 0x40000
     package_end = slot_loader.FIRMWARE_OEM_OFFSET + len(config["oem"])
@@ -300,7 +302,7 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
 
 def write_candidate(output, device_data=None, tee1=None, fastboot_args=None, *,
                     donor_preloader=None, donor_atf=None, oem_code=None, stock_pvt_dtb=None,
-                    donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
+                    donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00, lk_offset=None):
     if donor_preloader is None or donor_atf is None:
         loaded_pl, loaded_atf = donor_ota.load_donor_pair(donor_dir=donor_dir)
         donor_preloader = loaded_pl if donor_preloader is None else donor_preloader
@@ -309,6 +311,7 @@ def write_candidate(output, device_data=None, tee1=None, fastboot_args=None, *,
         device_data, fastboot_args,
         donor_preloader=donor_preloader, oem_code=oem_code, stock_pvt_dtb=stock_pvt_dtb,
         donor_dir=donor_dir, tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size,
+        lk_offset=lk_offset,
     )
     manifest["tee2_atf_size"] = hex(tee2_atf_size)
     manifest["tee2_tee_size"] = hex(tee2_tee_size)
@@ -342,6 +345,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--dummy-meid", action="store_true", help="explicit software dummy EchoMuseDummyID1")
     parser.add_argument("--fastboot-args", type=Path, help="experimental native LK arguments, mode 99; test unit only")
+    parser.add_argument("--lk-slot", choices=("a", "b"), default="a", help="LK slot the button path loads")
     parser.add_argument("--donor-dir", type=Path, help="directory containing verified NS6548 donor files")
     parser.add_argument("--donor-ota", type=Path, help="local Fire OS 6.5.4.8 (NS6548/3252) OTA file")
     parser.add_argument("--download-donor", action="store_true", help="download NS6548 donor ranges from Amazon's official OTA URL")
@@ -364,6 +368,7 @@ def main():
     manifest = write_candidate(
         args.output, device_data, tee1=args.tee1.read_bytes(), fastboot_args=fastboot_args,
         donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
+        lk_offset={"a": 0x100000, "b": 0x280000}[args.lk_slot],
     )
     print(json.dumps(manifest, indent=2))
 

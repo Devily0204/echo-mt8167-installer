@@ -215,6 +215,9 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
             raise ValueError("Fastboot needs the bounded original preloader ATAG list")
         if prepare(args) != args:
             raise ValueError("Fastboot arguments must select mode 99 and reserve the bridge firmware")
+        lk_offset = int(firmware.get("lk_offset", 0x100000))
+        if lk_offset not in (0x100000, 0x280000):
+            raise ValueError(f"unsupported LK partition offset: {lk_offset:#x}")
         load(0, 0x10005380)
         code.extend((0xE5901000, 0xE3C11D07, 0xE5801000))
         load(1, 0x400)
@@ -229,7 +232,7 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
         code.extend((0xE5901000, 0xE3110B01, ("b", 1, "normal_slot")))
         emit("B")
         code.extend((0xE3A00001, 0xE589003C))
-        load(5, 0x100000)
+        load(5, lk_offset)
         load(6, 0x3A000)
         load(7, BOOT_IMAGE)
         read_object(5, 6, 7)

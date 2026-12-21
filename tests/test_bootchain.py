@@ -35,6 +35,7 @@ from install_bootchain import (
     device_preloader,
     extract_oem_code,
     is_stock_bootchain,
+    qualified_lk,
     validate_boot_layout,
     validate_tee2,
 )
@@ -859,6 +860,15 @@ class BootchainChecks(unittest.TestCase):
                 ),
                 uart=True,
             )
+            stage_with_atags_b = slot_loader.build(
+                firmware=dict(
+                    dtb=valid_dtb, initrd_end_offset=initrd_off, bridge=bytes(bridge),
+                    oem=oem_code, meid=b"EchoMuseDummyID1", donor=donor,
+                    atf_size=0xD600, tee_size=0x232C00, fastboot_args=prepared_atags, lk_offset=0x280000,
+                ),
+                uart=True,
+            )
+            self.assertNotEqual(stage_with_atags, stage_with_atags_b)
 
             def wrap_tee1(stage):
                 buf = bytearray(tee1_stock)
@@ -867,6 +877,7 @@ class BootchainChecks(unittest.TestCase):
 
             tee1_post_ota = wrap_tee1(stage_no_atags)
             tee1_with_atags = wrap_tee1(stage_with_atags)
+            tee1_with_atags_b = wrap_tee1(stage_with_atags_b)
 
             def mutate_in(base_tee1, off, val=None):
                 m = bytearray(base_tee1)
@@ -930,6 +941,8 @@ class BootchainChecks(unittest.TestCase):
                     boot0, tee1_post_ota, expected_serial="G091470502050TEST", donor=donor))
                 self.assertTrue(installer.is_stock_with_leftover_block11(
                     boot0, tee1_with_atags, expected_serial="G091470502050TEST", donor=donor))
+                self.assertTrue(installer.is_stock_with_leftover_block11(
+                    boot0, tee1_with_atags_b, expected_serial="G091470502050TEST", donor=donor))
                 self.assertFalse(installer.is_stock_with_leftover_block11(
                     boot0, tee1_post_ota, expected_serial="OTHER_SERIAL", donor=donor))
                 for idx, mutated in enumerate(mutated_cases):
@@ -946,6 +959,51 @@ class BootchainChecks(unittest.TestCase):
                 for idx, mutated in enumerate(mutated_cases):
                     with self.assertRaises(ValueError, msg=f"mutated case #{idx} unexpectedly selected"):
                         installer.select_stock_profile(boot0, mutated, tee2, donor=donor, allow_patched=True)
+
+    def test_qualified_lk_after_single_ota(self):
+        import firmware_profile
+
+        def lk_partition(body):
+            image = bytearray(b"\xff" * 0x180000)
+            struct.pack_into("<2I", image, 0, 0x58881688, len(body))
+            image[512:512 + len(body)] = body
+            return bytes(image)
+
+        body = b"Q" * 0x3903C
+        ref = {"lk_body_size": len(body), "lk_body_sha256": hashlib.sha256(body).hexdigest()}
+        with patch.dict(firmware_profile.STOCK_REF, ref):
+            self.assertTrue(qualified_lk(lk_partition(body)))
+            self.assertFalse(qualified_lk(lk_partition(b"S" * 0x38E28)))        # stale pre-OTA size
+            self.assertFalse(qualified_lk(lk_partition(b"X" * len(body))))      # wrong hash
+            self.assertFalse(qualified_lk(lk_partition(body)[:0x100000]))       # truncated partition
+
+    def test_button_fastboot_lk_offset(self):
+        import firmware_profile
+        import lk_bootargs
+        import slot_loader
+
+        donor = make_synthetic_donor()
+        bridge = firmware_profile.select_firmware_bridge(0xD600)
+        dtb = b"androidboot.slot_suffix=_a ubi.block=1,0 root=/dev/ubiblock1_0\0".ljust(0x100, b"\0")
+        mem_tag = bytearray(60 * 4)
+        struct.pack_into("<2I", mem_tag, 0, 60, 0x88610005)
+        struct.pack_into("<2I", mem_tag, 8, 1, 0xF9C0000)
+        struct.pack_into("<I", mem_tag, 0x20, 1)
+        struct.pack_into("<2Q", mem_tag, 0x28, 0x40000000, 0xF9C0000)
+        struct.pack_into("<2Q", mem_tag, 0xE0, 0x4F9C0000, 0x40000)
+        stock_atags = (
+            struct.pack("<3I", 3, 0x88610001, 0) + struct.pack("<3I", 3, 0x88610002, 0)
+            + struct.pack("<2I", 2, 0x88610004) + bytes(mem_tag) + struct.pack("<2I", 0, 0)
+        ).ljust(lk_bootargs.SIZE, b"\0")
+        base = dict(dtb=dtb, initrd_end_offset=0, bridge=bytes(bridge),
+                    oem=b"O" * STOCK_REF["oem_code_size"], meid=b"EchoMuseDummyID1", donor=donor,
+                    atf_size=0xD600, tee_size=0x232C00, fastboot_args=lk_bootargs.prepare(stock_atags))
+        with patch.object(slot_loader.reader, "DONOR_SHA", hashlib.sha256(donor).hexdigest()):
+            default = slot_loader.build(firmware=base, uart=True)
+            self.assertEqual(default, slot_loader.build(firmware=dict(base, lk_offset=0x100000), uart=True))
+            self.assertNotEqual(default, slot_loader.build(firmware=dict(base, lk_offset=0x280000), uart=True))
+            with self.assertRaises(ValueError):
+                slot_loader.build(firmware=dict(base, lk_offset=0x180000), uart=True)
 
 
 if __name__ == "__main__":
