@@ -96,8 +96,8 @@ def match_tee2_profiles(tee2):
         supported = ", ".join(sorted({f"{p['tee2_atf_size']:#x}/{p['tee2_tee_size']:#x}" for p in profiles}))
         raise ValueError(
             f"unsupported TEE2 container sizes atf={atf_dsize:#x} tee={tee_dsize:#x} "
-            f"(supported: {supported}; firmware era mismatch — update Stock Fire OS to NS6561+ "
-            f"via Amazon OTA before installing; refusing bootchain writes)"
+            f"(supported: {supported}; firmware era mismatch — update Stock Fire OS to a qualified "
+            f"release via Amazon OTA before installing; refusing bootchain writes)"
         )
 
     actual_atf_sha = sha(tee2[0:tee_offset])
@@ -106,7 +106,7 @@ def match_tee2_profiles(tee2):
     if not atf_matches:
         raise ValueError(
             f"unsupported TEE2 atf container hash {actual_atf_sha} "
-            f"(firmware era mismatch; update Stock Fire OS to NS6561+ via Amazon OTA "
+            f"(firmware era mismatch; update Stock Fire OS to a qualified release via Amazon OTA "
             f"before installing; refusing bootchain writes)"
         )
     matched = []
@@ -341,30 +341,42 @@ def _extract_leftover_block11_serial(tee1, *, donor=None):
             donor, _ = donor_ota.load_donor_pair()
         except (FileNotFoundError, ValueError):
             return None
-    size_pairs = sorted({(p["tee2_atf_size"], p["tee2_tee_size"]) for p in get_stock_profiles()})
+    oem_sha = sha(oem_code)
+    matching_profiles = [p for p in get_stock_profiles() if p["oem_code_sha256"] == oem_sha]
+    if not matching_profiles:
+        return None
+    size_pairs = sorted({(p["tee2_atf_size"], p["tee2_tee_size"]) for p in matching_profiles})
+    import lk_profiles
+    lk_options = ([(233532, 0x100000)] if fastboot_args is None else [
+        (profile.body_size, offset)
+        for profile in lk_profiles.PROFILES.values()
+        for offset in lk_profiles.LK_PARTITION_OFFSETS.values()
+    ])
     for atf_size, tee_size in size_pairs:
         try:
-            bridge = select_firmware_bridge(atf_size)
+            bridge = select_firmware_bridge(atf_size, tee_size, oem_code_sha256=oem_sha)
         except ValueError:
             continue
-        cfg = {
-            "dtb": dtb,
-            "initrd_end_offset": initrd_end_offset,
-            "bridge": bytes(bridge),
-            "oem": oem_code,
-            "meid": b"EchoMuseDummyID1",
-            "donor": donor,
-            "atf_size": atf_size,
-            "tee_size": tee_size,
-        }
-        if fastboot_args is not None:
-            cfg["fastboot_args"] = fastboot_args
-        try:
-            rebuilt = slot_loader.build(firmware=cfg, uart=True)
-        except (AssertionError, ValueError):
-            continue
-        if rebuilt == block11:
-            return serial_text
+        for lk_body_size, lk_offset in dict.fromkeys(lk_options):
+            cfg = {
+                "dtb": dtb,
+                "initrd_end_offset": initrd_end_offset,
+                "bridge": bytes(bridge),
+                "oem": oem_code,
+                "meid": b"EchoMuseDummyID1",
+                "donor": donor,
+                "atf_size": atf_size,
+                "tee_size": tee_size,
+            }
+            if fastboot_args is not None:
+                cfg["fastboot_args"] = fastboot_args
+            try:
+                rebuilt = slot_loader.build(firmware=cfg, uart=True,
+                                            lk_body_size=lk_body_size, lk_offset=lk_offset)
+            except (AssertionError, ValueError):
+                continue
+            if rebuilt == block11:
+                return serial_text
     return None
 
 
@@ -443,6 +455,40 @@ def extract_oem_code(current, tee1, *, allow_patched=False, profile=None):
     if allow_patched:
         return extract_oem_code_from_patched_tee1(tee1, expected_sha=prof["oem_code_sha256"])
     raise ValueError("installation requires the qualified stock preloader and TEE1")
+
+
+def button_fastboot_lk(adb, table, slots=("lk_a", "lk_b")):
+    """Pick the qualified stock LK image (lk_a preferred, else lk_b) for button Fastboot.
+
+    Returns immediately when lk_a qualifies so an unreadable secondary lk_b
+    partition cannot block installation. Only full-length (0x180000) reads pass
+    qualification. If an ADB read raises CalledProcessError or TimeoutExpired on
+    lk_a, falls back to lk_b; if neither qualifies and a read failed, re-raises
+    fail-closed.
+    """
+    import lk_profiles
+    from firmware_formats import mtd_partition
+    read_errors = []
+    for slot in slots:
+        offset = lk_profiles.LK_PARTITION_OFFSETS[slot]
+        try:
+            device = mtd_partition(table, slot, lk_profiles.LK_PARTITION_SIZE)
+        except ValueError:
+            continue
+        try:
+            image = adb("exec-out", "cat", device)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            read_errors.append((slot, exc))
+            continue
+        if len(image) != lk_profiles.LK_PARTITION_SIZE:
+            continue
+        profile = lk_profiles.find_profile_for_lk(image, "crumpet", require_full_partition=True)
+        if profile is not None:
+            return slot, offset, profile, image
+    if read_errors:
+        failed = ", ".join(slot for slot, _ in read_errors)
+        raise RuntimeError(f"failed to read LK partition ({failed}) while checking button Fastboot") from read_errors[0][1]
+    raise ValueError("button Fastboot requires a qualified original LK in lk_a or lk_b")
 
 
 def bootchain_status(current, is_stock, candidate):
@@ -568,19 +614,35 @@ def install(args):
         if "preloader_atags" not in data:
             raise ValueError("original ATAG capture missing; start RAM recovery with the updated Fastboot bundle")
         fastboot_args = prepare(data["preloader_atags"])
-        validate_boot_layout(backups["brhgptpl_0"], {"lk_a": (0x100000, 0x180000)})
-        lk = adb("exec-out", "cat", mtd_partition(table, "lk_a", 0x180000))
-        lk_body_size = STOCK_REF["lk_body_size"]
-        if (len(lk) != 0x180000 or struct.unpack_from("<2I", lk) != (0x58881688, lk_body_size)
-                or sha(lk[512:512 + lk_body_size]) != STOCK_REF["lk_body_sha256"]):
-            raise ValueError("button Fastboot requires the qualified original LK")
-        (work / "original-lk_a.bin").write_bytes(lk)
-        manifest = write_candidate(
-            work / "firmware", data, tee1=backups["tee1"], fastboot_args=fastboot_args,
-            donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
-            donor_dir=getattr(args, "donor_dir", None),
-            tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
-        )
+        validate_boot_layout(backups["brhgptpl_0"])
+        slot, lk_offset, lk_profile, lk = button_fastboot_lk(adb, table)
+        (work / f"original-{slot}.bin").write_bytes(lk)
+        def build_for_lk(offset, profile):
+            built = write_candidate(
+                work / "firmware", data, tee1=backups["tee1"], fastboot_args=fastboot_args,
+                donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
+                donor_dir=getattr(args, "donor_dir", None),
+                tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
+                lk_body_size=profile.body_size, lk_offset=offset,
+            )
+            return built, (work / "firmware/tee1_firmware_candidate.bin").read_bytes()
+        manifest, new_tee1 = build_for_lk(lk_offset, lk_profile)
+        if (
+            not stock
+            and not post_ota_leftover
+            and slot == "lk_a"
+            and (backups["brhgptpl_0"], backups["tee1"]) != (preloader, new_tee1)
+        ):
+            try:
+                alt_slot, alt_offset, alt_profile, alt_lk = button_fastboot_lk(adb, table, slots=("lk_b",))
+            except (RuntimeError, ValueError):
+                alt_slot = None
+            if alt_slot is not None:
+                alt_manifest, alt_tee1 = build_for_lk(alt_offset, alt_profile)
+                if (backups["brhgptpl_0"], backups["tee1"]) == (preloader, alt_tee1):
+                    slot, lk_offset, lk_profile, lk = alt_slot, alt_offset, alt_profile, alt_lk
+                    manifest, new_tee1 = alt_manifest, alt_tee1
+                    (work / f"original-{slot}.bin").write_bytes(lk)
     else:
         manifest = write_candidate(
             work / "firmware", data, tee1=backups["tee1"],
@@ -588,7 +650,7 @@ def install(args):
             donor_dir=getattr(args, "donor_dir", None),
             tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
         )
-    new_tee1 = (work / "firmware/tee1_firmware_candidate.bin").read_bytes()
+        new_tee1 = (work / "firmware/tee1_firmware_candidate.bin").read_bytes()
     state = (
         "stock-after-ota"
         if post_ota_leftover

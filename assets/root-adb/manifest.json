@@ -41,6 +41,30 @@
       "expected_hex": "19f0d5fa",
       "replacement_hex": "012000bf",
       "patched_sha256": "088cb00a4284129f2031f0fe59c82983f09588ae95051357c9e23c8e08231de1"
+    },
+    {
+      "name": "fireos-crumpet-ns6548-3252n",
+      "source_sha256": "62cb132d943c8e84839821daa295bdde35dec2684656004becda8ad7a34c048c",
+      "offset": 1430,
+      "expected_hex": "19f0d5fa",
+      "replacement_hex": "012000bf",
+      "patched_sha256": "6e2c6a770b1da75d190ac806307aee821f88254333783aff55237f8ca952f961"
+    },
+    {
+      "name": "fireos-crumpet-ns6555-4307n",
+      "source_sha256": "cab52071982468af1c701875f193bcdeb888301b82d39327c3106eb9d2a67371",
+      "offset": 1430,
+      "expected_hex": "19f0d5fa",
+      "replacement_hex": "012000bf",
+      "patched_sha256": "244cc751573442e9cd651646e8713f9a9353a173adb2aaaa8ed6d4c4ef48e136"
+    },
+    {
+      "name": "fireos-crumpet-ns6559-4660n",
+      "source_sha256": "d8d7e809eb6a96b71877623e39eca744b103929eb91f2b0479170147c8548067",
+      "offset": 1430,
+      "expected_hex": "19f0d5fa",
+      "replacement_hex": "012000bf",
+      "patched_sha256": "c1b66a726923e33bd9496afea263c588c981454586dcc249e2bcba9d396f140a"
     }
   ]
 }

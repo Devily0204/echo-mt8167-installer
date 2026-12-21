@@ -9,8 +9,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 import build_echo_fastboot as fastboot
+import lk_profiles
 import lk_stage_loader as lk
-from firmware_formats import idme_records, mtd_partition, serialize_fdt
+from firmware_formats import idme_records, mtd_partition, serialize_fdt, validate_bundle_bootargs
 from firmware_profile import PROFILE, STOCK_REF
 
 MAGIC = b"EMLKv3\0\0"
@@ -23,7 +24,10 @@ BUNDLE_SHA = "6deacccf4cac8534b97e4c3f320c8fb2c812d0d1e62efded4f4f8d22b1969a9f"
 DUMMY_MEID = b"EchoMuseDummyID1"
 
 
-def capture_code(destination, devinfo_destination):
+def capture_code(destination, devinfo_destination, profile=None):
+    profile = profile or lk_profiles.default_profile("crumpet")
+    memcpy = profile.symbol("memcpy_even")
+    get_devinfo = profile.symbol("get_devinfo_thumb")
     source = f"""push {{r0-r12,lr}}
 movw r4, #{destination & 0xffff}
 movt r4, #{destination >> 16}
@@ -49,8 +53,8 @@ mov r0,r4
 addw r0,r0,#{PREFIX}
 mov r1,r8
 mov r2,r6
-movw r3,#0x0858
-movt r3,#0x41e2
+movw r3,#{memcpy & 0xffff:#06x}
+movt r3,#{memcpy >> 16:#06x}
 blx r3
 str r6,[r4,#{PREFIX - 4}]
 rev r0,r6
@@ -62,8 +66,8 @@ str r0,[r10],#4
 movs r5,#0
 capture_word:
 mov r0,r5
-movw r3,#0x363d
-movt r3,#0x41e2
+movw r3,#{get_devinfo & 0xffff:#06x}
+movt r3,#{get_devinfo >> 16:#06x}
 blx r3
 str r0,[r7],#4
 str r0,[r10],#4
@@ -98,10 +102,11 @@ pop {{r0-r12,pc}}
     return lk._assemble(source, lk.STAGE_ADDR + 0xC00)
 
 
-def capture_preloader_args(destination):
-    return lk._assemble(f"""
+def capture_preloader_args(destination, profile=None):
+    profile = profile or lk_profiles.default_profile("crumpet")
+    source = f"""
 push {{r0-r12,lr}}
-ldr r1,=0x41e00020
+ldr r1,={profile.symbol("preloader_arg_ptr"):#x}
 ldr r1,[r1]
 ldr r0,=0x40000000
 cmp r1,r0
@@ -111,7 +116,7 @@ cmp r1,r0
 bhi done
 ldr r0,={destination:#x}
 movw r2,#1024
-ldr r3,=0x41e20858
+ldr r3,={profile.symbol("memcpy_even"):#x}
 blx r3
 ldr r0,={destination & ~31:#x}
 ldr r1,={destination + 1024:#x}
@@ -123,12 +128,13 @@ blo clean
 dsb sy
 done:
 pop {{r0-r12,lr}}
-movw r4,#0x5ea4
+movw r4, #{profile.symbol("endpoint_clear") & 0xffff:#06x}
 b.w {lk.STAGE_ADDR + 6:#x}
-""", lk.STAGE_ADDR + 0xD00)
+"""
+    return lk._assemble(source, lk.STAGE_ADDR + 0xD00)
 
 
-def build_capture_bundle(baseline=None, manifest=None):
+def build_capture_bundle(baseline=None, manifest=None, lk_build=None):
     if baseline is None or manifest is None:
         raise ValueError("a freshly built Fastboot bundle and manifest are required")
     if (len(baseline) != manifest["bundle_size"]
@@ -136,12 +142,23 @@ def build_capture_bundle(baseline=None, manifest=None):
             or manifest["ramdisk_offset"] != "0x990000"):
         raise ValueError("changed or already relocated baseline bundle")
     manifest = dict(manifest)
+    board = manifest.get("board") or str(manifest.get("target_product", "crumpet")).lower()
+    target_lk = manifest.get("lk_build")
+    if lk_build is not None:
+        if target_lk is not None and lk_profiles.normalize_build(lk_build) != lk_profiles.normalize_build(target_lk):
+            raise ValueError("device-data --lk-build differs from the bundle manifest lk_build")
+        target_lk = lk_build
+    profile = (lk_profiles.get_profile(target_lk, board) if target_lk is not None
+               else lk_profiles.default_profile(board))
     supported_kernels = set(PROFILE.get("supported_recovery_kernels", {}).keys())
     if manifest["kernel_sha256"] not in supported_kernels:
         raise ValueError("unsupported recovery kernel geometry")
-    start, length = fastboot.FDT_OFF, int(manifest["fdt_size"], 16)
+    manifest_readonly, nodes = validate_bundle_bootargs(baseline, manifest)
+    if manifest_readonly or nodes is None:
+        raise ValueError("refusing to instrument a read-only recovery bundle for device-data capture")
+    raw_fdt_size = manifest["fdt_size"]
+    start, length = fastboot.FDT_OFF, (int(raw_fdt_size, 0) if isinstance(raw_fdt_size, str) else raw_fdt_size)
     template = baseline[start:start + length]
-    nodes = fastboot.fdt_properties(template)
     nodes["/chosen"][PROPERTY] = b"\xa5" * CAPTURE_SIZE
     nodes["/chosen"][ATAG_PROPERTY] = b"\xa7" * 1024
     nodes["/chosen"]["atag,devinfo"] = b"\xa6" * 404
@@ -153,19 +170,20 @@ def build_capture_bundle(baseline=None, manifest=None):
     destination = 0x45980000 + fdt.index(b"\xa5" * CAPTURE_SIZE)
     args_destination = 0x45980000 + fdt.index(b"\xa7" * 1024)
     devinfo_destination = 0x45980000 + fdt.index(b"\xa6" * 404)
-    sections = lk._split_sections(Path(lk.__file__).with_suffix(".S").read_text())
+    sections = lk._split_sections(lk.resolve_source(
+        Path(lk.__file__).with_suffix(".S").read_text(), profile))
     sections["kernel_hook"] = sections["kernel_hook"].replace(
         "kernel_entry_hook:", "kernel_entry_hook:\n    push {r3,lr}\n    movw r3,#0x1c01\n    movt r3,#0x4597\n    blx r3\n    pop {r3,lr}")
-    stage = bytearray(lk.assemble_loader_stage())
+    stage = bytearray(lk.assemble_loader_stage(profile=profile))
     hook = lk._assemble(sections["kernel_hook"], 0x41E45200)
     if len(hook) > 0x1E0:
         raise ValueError("device-data hook overlaps LK workspace")
     stage[0x720:0x900] = hook.ljust(0x1E0, b"\0")
-    code = capture_code(destination, devinfo_destination)
+    code = capture_code(destination, devinfo_destination, profile=profile)
     if len(code) > 0x100:
         raise ValueError("device-data helper exceeds stage")
     stage[0xC00:0xC00 + len(code)] = code
-    args_code = capture_preloader_args(args_destination)
+    args_code = capture_preloader_args(args_destination, profile=profile)
     if len(args_code) > 0x300 or stage[2:6] != bytes.fromhex("45f6a464"):
         raise ValueError("preloader argument hook exceeds qualified stage layout")
     stage[0xD00:0xD00 + len(args_code)] = args_code
@@ -186,6 +204,7 @@ def build_capture_bundle(baseline=None, manifest=None):
                     initrd_address="0x459a0000", initrd_end=hex(0x459A0000 + len(ramdisk)),
                     cmdline=cmdline.rstrip(b"\0").decode(), stage_source="tools/device_data.py + lk_stage_loader.S",
                     stage_sha256=hashlib.sha256(stage).hexdigest(), bundle_size=len(result),
+                    lk_build=profile.build,
                     android_id=result[576:596].hex(), hardware_tested=False,
                     baseline_sha256=hashlib.sha256(baseline).hexdigest(), efuse_writes=0, nand_writes=0,
                     crypto_mmio_writes=0, original_meid_capture=False)
@@ -298,12 +317,14 @@ if __name__ == "__main__":
     parser.add_argument("--collect", type=Path)
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial", default="0123456789ABCDEF")
+    parser.add_argument("--lk-build", help="Override/validate the LK build descriptor in the bundle manifest")
     args = parser.parse_args()
     if args.collect:
         print(json.dumps(collect(args.collect, args.adb, args.serial), indent=2))
     elif args.bundle:
         path = args.bundle
-        image, report = build_capture_bundle(path.read_bytes(), json.loads(path.with_suffix(".json").read_text()))
+        image, report = build_capture_bundle(path.read_bytes(), json.loads(path.with_suffix(".json").read_text()),
+                                             lk_build=args.lk_build)
         report["bundle_sha256"] = hashlib.sha256(image).hexdigest()
         report["sources"] = {"recovery": "VM-built recovery.img"}
         path.write_bytes(image)

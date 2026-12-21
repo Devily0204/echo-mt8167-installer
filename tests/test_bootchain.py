@@ -243,10 +243,12 @@ class BootchainChecks(unittest.TestCase):
             build._resolve_board_compatible({"board_compatible": b"amzn,crumpet-pvt", "idme": mp_idme})
 
         loaded = []
+        synth_oem = b"O" * firmware_profile.STOCK_REF["oem_code_size"]
         with patch.object(build, "load_stock_dtb", side_effect=lambda c, donor_dir=None: loaded.append((c, donor_dir)) or mp_fdt), \
-                patch.object(build, "firmware_dtb", return_value=(b"built-dtb", 128)):
+                patch.object(build, "firmware_dtb", return_value=(b"built-dtb", 128)), \
+                patch.dict(firmware_profile.DERIVED, {"oem_code.bin": hashlib.sha256(synth_oem).hexdigest()}):
             cfg = build.inputs(
-                {"meid": b"EchoMuseDummyID1", "oem_code": b"oem", "idme": mp_idme, "board_compatible": b"amzn,crumpet-mp-prq"},
+                {"meid": b"EchoMuseDummyID1", "oem_code": synth_oem, "idme": mp_idme, "board_compatible": b"amzn,crumpet-mp-prq"},
                 donor_preloader=b"donor",
                 donor_dir=Path("/tmp/ext-donor"),
             )

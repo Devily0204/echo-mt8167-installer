@@ -165,18 +165,38 @@ function Find-LibusbDirectory {
     return $null
 }
 
-function Detect-FastbootBoard([string]$Libusb) {
+function Get-JsonProp($Obj, [string]$Name) {
+    if ($null -ne $Obj -and $Obj.PSObject.Properties.Match($Name).Count -gt 0) {
+        return $Obj.$Name
+    }
+    return $null
+}
+
+function Detect-FastbootTarget([string]$Libusb) {
     $detectArgs = $pythonArgs + @((Join-Path $bundle 'tools/run_echo_fastboot.py'), '--detect-board')
     $libusb = if ($Libusb) { $Libusb } else { Find-LibusbDirectory }
     if ($libusb) { $detectArgs += @('--libusb-dir', $libusb) }
     $raw = Invoke-Checked $pythonPath $detectArgs 'Could not identify the connected Fastboot device'
     try {
         $info = $raw | ConvertFrom-Json
-        if ($info.board -notin @('crumpet', 'doebrite')) { throw "Unsupported board: $($info.board)" }
-        return [string]$info.board
+        $boardVal = Get-JsonProp $info 'board'
+        if ($boardVal -notin @('crumpet', 'doebrite')) { throw "Unsupported board: $boardVal" }
+        $fbObj = Get-JsonProp $info 'fastboot'
+        $topLk = Get-JsonProp $info 'lk_build'
+        $fbLk = Get-JsonProp $fbObj 'lk_build'
+        $fbDesc = Get-JsonProp $fbObj 'lk_build_desc'
+        $lkRaw = if ($topLk) { [string]$topLk } elseif ($fbLk) { [string]$fbLk } elseif ($fbDesc) { [string]$fbDesc } else { '' }
+        if (-not $lkRaw) { throw 'Could not read the connected LK build descriptor' }
+        $lkBuild = $lkRaw.Trim().ToLowerInvariant()
+        if ($lkBuild.StartsWith('okay')) { $lkBuild = $lkBuild.Substring(4) }
+        return @{ Board = [string]$boardVal; LkBuild = $lkBuild }
     } catch {
         throw "Could not parse Fastboot board detection result: $raw"
     }
+}
+
+function Detect-FastbootBoard([string]$Libusb) {
+    return (Detect-FastbootTarget $Libusb).Board
 }
 
 function Capture-FastbootDiagnostics([string]$Libusb) {
@@ -268,28 +288,38 @@ if library_path is not None:
             $script:fastbootOnlyDone = $true
             return
         }
-        $board = [string]$fbInfo.board
+        $board = [string](Get-JsonProp $fbInfo 'board')
+        $fbLkDesc = Get-JsonProp $fbInfo 'lk_build_desc'
+        $fbExpLk = Get-JsonProp $fbInfo 'expected_lk_build'
+        $lkRaw = if ($fbLkDesc) { [string]$fbLkDesc } elseif ($fbExpLk) { [string]$fbExpLk } else { '' }
+        $script:detectedLkBuild = $lkRaw.Trim().ToLowerInvariant()
+        if ($script:detectedLkBuild.StartsWith('okay')) { $script:detectedLkBuild = $script:detectedLkBuild.Substring(4) }
         $step = 'Start RAM recovery'
     } else {
-        $board = Detect-FastbootBoard $usbDirectory
+        $target = Detect-FastbootTarget $usbDirectory
+        $board = [string]$target.Board
+        $script:detectedLkBuild = [string]$target.LkBuild
     }
     $script:detectedBoard = $board
-    Write-Host "Detected Fastboot board: $board."
-    $recoveryBundle = Ensure-RecoveryBundle $board ([bool]$BackupOnly)
+    Write-Host "Detected Fastboot board: $board, LK build: $($script:detectedLkBuild)."
+    $recoveryBundle = Ensure-RecoveryBundle $board ([bool]$BackupOnly) $script:detectedLkBuild
     $runnerArgs = $pythonArgs + @(
         (Join-Path $bundle 'tools/run_echo_fastboot.py'),
         '--bundle', $recoveryBundle,
         '--adb', $adbPath,
         '--execute'
     )
+    if ($BackupOnly) { $runnerArgs += @('--readonly') }
     if ($usbDirectory) { $runnerArgs += @('--libusb-dir', $usbDirectory) }
     Write-Host 'Starting RAM recovery through Fastboot. Waiting for the USB ADB connection (up to 120 seconds).'
     $null = Invoke-Checked $pythonPath $runnerArgs 'Could not start RAM recovery. Check the Fastboot driver binding and the starter message below'
     Write-Host 'RAM recovery has started.'
 }
 
-function Ensure-RecoveryBundle([string]$Board = 'crumpet', [bool]$ReadOnly = $false) {
+function Ensure-RecoveryBundle([string]$Board = 'crumpet', [bool]$ReadOnly = $false, [string]$LkBuild = '') {
     if ($Board -notin @('crumpet', 'doebrite')) { throw "Unsupported board: $Board" }
+    $targetLk = $LkBuild.Trim().ToLowerInvariant()
+    if ($targetLk.StartsWith('okay')) { $targetLk = $targetLk.Substring(4) }
     $bundleName = if ($ReadOnly) { "$Board-recovery-ro.bin" } elseif ($Board -eq 'doebrite') { 'doebrite-recovery.bin' } else { 'crumpet-recovery.bin' }
     $cand = Join-Path $bundle $bundleName
     $meta = [IO.Path]::ChangeExtension($cand, '.json')
@@ -304,9 +334,32 @@ function Ensure-RecoveryBundle([string]$Board = 'crumpet', [bool]$ReadOnly = $fa
                 $initSha = (Get-FileHash -LiteralPath $initramfs -Algorithm SHA256).Hash.ToLowerInvariant()
                 $ramdiskMatch = ($metaObj.ramdisk_sha256 -eq $initSha)
             }
-            $manifestProduct = if ($null -ne $metaObj.target_product) { ([string]$metaObj.target_product).Trim().ToLowerInvariant() } else { '' }
-            $manifestReadOnly = [bool]$metaObj.readonly
-            if ($manifestProduct -eq $Board -and $manifestReadOnly -eq $ReadOnly -and $metaObj.kernel_sha256 -eq $expectedKernelSha -and $ramdiskMatch) {
+            $manifestProductRaw = Get-JsonProp $metaObj 'target_product'
+            $manifestProduct = if ($null -ne $manifestProductRaw) { ([string]$manifestProductRaw).Trim().ToLowerInvariant() } else { '' }
+            $roExact = @($metaObj.PSObject.Properties | Where-Object { $_.Name -ceq 'readonly' })
+            $roAnyCase = @($metaObj.PSObject.Properties | Where-Object { $_.Name -ieq 'readonly' })
+            $roMatch = ($roExact.Count -eq 1 -and $roAnyCase.Count -eq 1 -and ($roExact[0].Value -is [bool]) -and ($roExact[0].Value -eq $ReadOnly))
+            $manifestLkRaw = Get-JsonProp $metaObj 'lk_build'
+            $manifestLk = if ($null -ne $manifestLkRaw) { ([string]$manifestLkRaw).Trim().ToLowerInvariant() } else { '' }
+            $lkMatch = ($targetLk -eq '' -or $manifestLk -eq $targetLk)
+            $captureOk = $true
+            if ($Board -eq 'crumpet' -and -not $ReadOnly) {
+                $capAddr = Get-JsonProp $metaObj 'capture_address'
+                $atagAddr = Get-JsonProp $metaObj 'preloader_atags_address'
+                $rdOff = Get-JsonProp $metaObj 'ramdisk_offset'
+                $captureOk = ([bool]$capAddr -and [bool]$atagAddr -and ([string]$rdOff -eq '0x9a0000'))
+            }
+            $expectedSize = Get-JsonProp $metaObj 'bundle_size'
+            $expectedSha = Get-JsonProp $metaObj 'bundle_sha256'
+            $payloadOk = $false
+            if ($null -ne $expectedSize -and $null -ne $expectedSha) {
+                $actualSize = (Get-Item -LiteralPath $cand).Length
+                if ($actualSize -eq [int64]$expectedSize) {
+                    $actualSha = (Get-FileHash -LiteralPath $cand -Algorithm SHA256).Hash.ToLowerInvariant()
+                    $payloadOk = ($actualSha -eq ([string]$expectedSha).ToLowerInvariant())
+                }
+            }
+            if ($manifestProduct -eq $Board -and $roMatch -and $lkMatch -and $captureOk -and $payloadOk -and (Get-JsonProp $metaObj 'kernel_sha256') -eq $expectedKernelSha -and $ramdiskMatch) {
                 return $cand
             }
             Write-Host "Cached $bundleName does not match current release assets; rebuilding." -ForegroundColor Yellow
@@ -355,6 +408,10 @@ function Ensure-RecoveryBundle([string]$Board = 'crumpet', [bool]$ReadOnly = $fa
     }
     Ensure-Keystone
     $outBundle = Join-Path $bundle $bundleName
+    $outMeta = [IO.Path]::ChangeExtension($outBundle, '.json')
+    $stageName = "$([IO.Path]::GetFileNameWithoutExtension($bundleName)).staging-$PID.bin"
+    $stageBundle = Join-Path $bundle $stageName
+    $stageMeta = [IO.Path]::ChangeExtension($stageBundle, '.json')
     Write-Host "Assembling RAM recovery bundle locally: $bundleName"
     $buildArgs = $pythonArgs + @(
         (Join-Path $bundle 'tools/build_echo_fastboot.py'),
@@ -363,15 +420,28 @@ function Ensure-RecoveryBundle([string]$Board = 'crumpet', [bool]$ReadOnly = $fa
         '--slot', 'b',
         '--board', $Board,
         '--lk-loader',
-        '--output', $outBundle
+        '--output', $stageBundle
     )
     if ($ReadOnly) { $buildArgs += '--readonly' }
-    $null = Invoke-Checked $pythonPath $buildArgs 'Could not build Fastboot RAM recovery bundle'
-    if ($Board -eq 'crumpet' -and -not $ReadOnly) {
-        $null = Invoke-Checked $pythonPath ($pythonArgs + @(
-            (Join-Path $bundle 'tools/device_data.py'),
-            '--bundle', $outBundle
-        )) 'Could not instrument Fastboot RAM recovery bundle for device-data capture'
+    if ($targetLk) { $buildArgs += @('--lk-build', $targetLk) }
+    try {
+        $null = Invoke-Checked $pythonPath $buildArgs 'Could not build Fastboot RAM recovery bundle'
+        if ($Board -eq 'crumpet' -and -not $ReadOnly) {
+            $dataArgs = $pythonArgs + @(
+                (Join-Path $bundle 'tools/device_data.py'),
+                '--bundle', $stageBundle
+            )
+            if ($targetLk) { $dataArgs += @('--lk-build', $targetLk) }
+            $null = Invoke-Checked $pythonPath $dataArgs 'Could not instrument Fastboot RAM recovery bundle for device-data capture'
+        }
+        Move-Item -LiteralPath $stageBundle -Destination $outBundle -Force
+        Move-Item -LiteralPath $stageMeta -Destination $outMeta -Force
+    } finally {
+        foreach ($leftover in @($stageBundle, $stageMeta)) {
+            if (Test-Path -LiteralPath $leftover -PathType Leaf) {
+                Remove-Item -LiteralPath $leftover -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     return $outBundle
 }
@@ -472,7 +542,7 @@ function Backup-Device {
 }
 
 try {
-    foreach ($file in @('tools/install_slot.py', 'tools/install_transaction.py', 'tools/install_bootchain.py', 'tools/donor_ota.py', 'tools/sepolicy_patch.py', 'tools/patch_fireos_root_adb.py', 'tools/backup_device.py', 'tools/device_report.py', 'tools/finish_install.py', 'tools/run_echo_fastboot.py', 'tools/build_echo_fastboot.py', 'tools/device_data.py', 'tools/doebrite_bootchain.py', 'tools/doebrite_stage2.S', 'assets/rollback/tools.json', 'assets/rollback/crumpet-rollback-mtd', 'assets/rollback/crumpet-rollback-ubi', 'assets/bootchain/profile.json', 'assets/root-adb/manifest.json', 'assets/root-adb/slot-entry.bin', 'assets/root-adb/busybox', 'recovery-tools.json', 'install.json')) {
+    foreach ($file in @('tools/install_slot.py', 'tools/install_transaction.py', 'tools/install_bootchain.py', 'tools/donor_ota.py', 'tools/sepolicy_patch.py', 'tools/patch_fireos_root_adb.py', 'tools/backup_device.py', 'tools/device_report.py', 'tools/finish_install.py', 'tools/run_echo_fastboot.py', 'tools/build_echo_fastboot.py', 'tools/device_data.py', 'tools/lk_profiles.py', 'tools/doebrite_bootchain.py', 'tools/doebrite_stage2.S', 'assets/rollback/tools.json', 'assets/rollback/crumpet-rollback-mtd', 'assets/rollback/crumpet-rollback-ubi', 'assets/bootchain/profile.json', 'assets/root-adb/manifest.json', 'assets/root-adb/slot-entry.bin', 'assets/root-adb/busybox', 'recovery-tools.json', 'install.json')) {
         if (-not (Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) {
             throw "Missing bundle file: $file. Extract the entire ZIP into one directory."
         }

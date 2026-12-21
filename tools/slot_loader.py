@@ -28,9 +28,13 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
           nonsecure=False, full_memory=False, embedded_dtb=False, chainload=False,
           stage2=False, stage2_copy_reset=False, stage2_expected=0, stage2_secure=False,
           stock_lk=False, stock_lk_boot4_reset=False,
-          stock_lk_handoff=False, firmware=None):
+          stock_lk_handoff=False, firmware=None, lk_body_size=233532, lk_offset=0x100000):
     if not firmware:
         raise ValueError("this packaged generator supports the firmware handoff only")
+    if lk_offset not in (0x100000, 0x280000):
+        raise ValueError(f"unsupported LK NAND offset: {lk_offset:#x}")
+    if lk_body_size <= 0 or lk_body_size % 4 or lk_body_size > 0x3A000 - MTK_HDR:
+        raise ValueError(f"unsupported LK body size: {lk_body_size}")
     E = 0x46C00000 if firmware else 0x43000000
     GATE, FRAME, OPS, HASH = E + 0x1800, E + 0x2000, E + 0x2100, E + 0x2200
     if firmware and any((force_b, reset_at, wdt, recovery, smc, nonsecure, full_memory,
@@ -229,18 +233,18 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
         code.extend((0xE5901000, 0xE3110B01, ("b", 1, "normal_slot")))
         emit("B")
         code.extend((0xE3A00001, 0xE589003C))
-        load(5, 0x100000)
+        load(5, lk_offset)
         load(6, 0x3A000)
         load(7, BOOT_IMAGE)
         read_object(5, 6, 7)
         code.append(0xE5970000)
         load(1, MTK_MAGIC)
         code.extend((0xE1500001, ("b", 1, "fail"), 0xE5970004))
-        load(1, 233532)
+        load(1, lk_body_size)
         code.extend((0xE1500001, ("b", 1, "fail")))
         load(0, BOOT_IMAGE + MTK_HDR)
         load(1, 0x41E00000)
-        load(2, 233532)
+        load(2, lk_body_size)
         labels["copy_lk_body"] = len(code)
         code.extend((0xE4903004, 0xE4813004, 0xE2522004, ("b", 1, "copy_lk_body")))
         load(0, E + FASTBOOT_ARGS_OFFSET)
@@ -484,7 +488,7 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
             labels["bridge_kernel"] = len(code)
         atf_size = int(firmware.get("atf_size", 0xD600))
         tee_size = int(firmware.get("tee_size", 0x232C00))
-        if atf_size not in (0xD600, 0xE600) or tee_size != 0x232C00:
+        if atf_size not in (0xD600, 0xE600) or tee_size not in (0x232C00, 0x232E00):
             raise ValueError(f"unsupported TEE2 container sizes: atf={atf_size:#x}, tee={tee_size:#x}")
         tee_src = 0x49000200 + atf_size + 0x200
         tee_dst = 0x40C35200 + atf_size + 0x200

@@ -61,20 +61,20 @@ bl clean_invalidate_range
 movs r0, #0x4b
 bl uart_putc
 
-movw r3, #0x42f9
-movt r3, #0x41e1
+LKMOV r3, cleanup_1_thumb
+
 blx r3
-movw r0, #0x504c
-movt r0, #0x41e5
-movw r3, #0xbbf5
-movt r3, #0x41e1
+LKMOV r0, aux_global
+
+LKMOV r3, cleanup_2_thumb
+
 blx r3
-movw r3, #0x2d1d
-movt r3, #0x41e1
+LKMOV r3, cleanup_3_thumb
+
 blx r3
 movs r0, #3
-movw r3, #0xbe85
-movt r3, #0x41e1
+LKMOV r3, cleanup_4_thumb
+
 blx r3
 /* CANARY_CLEANUP */
 /* MMU_OFF_OPTION */

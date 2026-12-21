@@ -259,14 +259,16 @@ class ProtocolChecks(unittest.TestCase):
                 "entry_thumb": "0x41e1d585",
                 "persistent_operations": [],
             }
+            per_board_lk = {"crumpet": lk.EXPECTED_LK_BUILD, "doebrite": lk.EXPECTED_DOEBRITE_LK_BUILD}
             for product, expected in (("CRUMPET", "crumpet"), ("DOEBRITE", "doebrite"), ("crumpet", "crumpet")):
                 with self.subTest(product=product):
-                    meta = dict(base_meta, target_product=product)
+                    meta = dict(base_meta, target_product=product, lk_build=per_board_lk[expected])
                     path.with_suffix(".json").write_text(json.dumps(meta))
                     captured = {}
-                    def fake_gates(_dev, size, expected_product=None):
+                    def fake_gates(_dev, size, expected_product=None, expected_lk_build=None):
                         captured["size"] = size
                         captured["expected_product"] = expected_product
+                        captured["expected_lk_build"] = expected_lk_build
                         return {"product": "OKAY" + expected.upper(), "board": expected}
                     with patch.object(lk, "open_fastboot", return_value=object()), \
                          patch.object(lk, "close_fastboot"), \
@@ -274,6 +276,7 @@ class ProtocolChecks(unittest.TestCase):
                         rc = runner.main(["--bundle", str(path), "--check"])
                     self.assertEqual(rc, 0)
                     self.assertEqual(captured["expected_product"], expected)
+                    self.assertEqual(captured["expected_lk_build"], per_board_lk[expected])
             for bad_product in (None, "", "UNKNOWN", 123):
                 with self.subTest(bad_product=bad_product):
                     meta = dict(base_meta)
@@ -298,12 +301,16 @@ class ProtocolChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             bundle_path = root / "doebrite-recovery.bin"
-            bundle_path.write_bytes(b"fake-bundle")
+            bundle_bytes = b"fake-bundle"
+            bundle_path.write_bytes(bundle_bytes)
             bundle_path.with_suffix(".json").write_text(
                 json.dumps({
                     "target_product": "DOEBRITE",
+                    "readonly": False,
                     "kernel_sha256": "kernhash",
                     "ramdisk_sha256": hashlib.sha256(b"fake-initramfs").hexdigest(),
+                    "bundle_size": len(bundle_bytes),
+                    "bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
                 }),
                 encoding="utf-8",
             )

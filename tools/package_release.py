@@ -20,6 +20,7 @@ HOST_TOOLS = (
     "doebrite_bootchain.py",
     "doebrite_stage2.S",
     "lk_fastboot.py",
+    "lk_profiles.py",
     "build_echo_fastboot.py",
     "lk_stage_loader.py",
     "lk_stage_loader.S",

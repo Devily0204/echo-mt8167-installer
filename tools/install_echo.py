@@ -15,6 +15,8 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import lk_profiles
+
 BUNDLE = Path(__file__).resolve().parents[1]
 REQUIRED_BUNDLE_FILES = (
     "tools/install_slot.py",
@@ -29,6 +31,7 @@ REQUIRED_BUNDLE_FILES = (
     "tools/run_echo_fastboot.py",
     "tools/build_echo_fastboot.py",
     "tools/device_data.py",
+    "tools/lk_profiles.py",
     "tools/doebrite_bootchain.py",
     "tools/doebrite_stage2.S",
     "assets/rollback/tools.json",
@@ -427,8 +430,9 @@ def capture_fastboot_diagnostics(python_path: str, args: argparse.Namespace, bun
         raise RuntimeError("Could not parse Fastboot diagnostics output (raw output omitted for privacy).") from error
 
 
-def detect_fastboot_board(python_path: str, args: argparse.Namespace, bundle: Path = BUNDLE) -> str:
-    """Read the connected Fastboot board without modifying the device."""
+def detect_fastboot_target(python_path: str, args: argparse.Namespace, bundle: Path = BUNDLE) -> Tuple[str, str]:
+    """Read the connected Fastboot board and LK build without modifying the device."""
+    import lk_profiles
     cmd = [python_path, str(bundle / "tools/run_echo_fastboot.py"), "--detect-board"]
     if args.libusb_dir:
         cmd += ["--libusb-dir", str(args.libusb_dir.resolve())]
@@ -436,18 +440,31 @@ def detect_fastboot_board(python_path: str, args: argparse.Namespace, bundle: Pa
     try:
         info = json.loads(raw)
         board = info["board"]
+        fastboot_info = info.get("fastboot") if isinstance(info.get("fastboot"), dict) else {}
+        lk_build = info.get("lk_build") or fastboot_info.get("lk_build") or fastboot_info.get("lk_build_desc")
     except (ValueError, KeyError, TypeError) as error:
         raise RuntimeError(f"Could not parse Fastboot board detection result: {raw}") from error
     if board not in SUPPORTED_BOARDS:
         raise RuntimeError(f"Unsupported Fastboot board: {board!r}")
-    return board
+    if not lk_build:
+        raise RuntimeError("Could not read the connected LK build descriptor")
+    return board, lk_profiles.normalize_build(lk_build)
 
 
-def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: str = "crumpet", bundle: Path = BUNDLE, *, readonly: bool = False) -> Path:
+def detect_fastboot_board(python_path: str, args: argparse.Namespace, bundle: Path = BUNDLE) -> str:
+    """Read the connected Fastboot board without modifying the device."""
+    return detect_fastboot_target(python_path, args, bundle)[0]
+
+
+def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: str = "crumpet", bundle: Path = BUNDLE, *, readonly: bool = False, lk_build: Optional[str] = None) -> Path:
     """Return path to a ready Fastboot RAM recovery bundle, assembling it on demand from
     assets/recovery/crumpet-initramfs.cpio.gz + Amazon OTA zImage-dtb when not prebuilt."""
+    import lk_profiles
     if board not in RECOVERY_BUNDLE_BY_BOARD:
         raise RuntimeError(f"Unsupported board: {board!r}")
+    target_lk = lk_profiles.normalize_build(lk_build) if lk_build else None
+    if target_lk is not None:
+        lk_profiles.get_profile(target_lk, board)
     candidates = (f"{board}-recovery-ro.bin",) if readonly else RECOVERY_BUNDLE_BY_BOARD[board]
     initramfs = bundle / INITRAMFS_ASSET
     profile_path = bundle / "assets/bootchain/profile.json"
@@ -466,9 +483,35 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
                 meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
                 raw_product = meta.get("target_product")
                 manifest_product = raw_product.strip().lower() if isinstance(raw_product, str) else ""
+                manifest_lk = meta.get("lk_build")
+                lk_match = (target_lk is None or (isinstance(manifest_lk, str) and lk_profiles.normalize_build(manifest_lk) == target_lk))
+                capture_ok = (
+                    readonly
+                    or board != "crumpet"
+                    or (
+                        bool(meta.get("capture_address"))
+                        and bool(meta.get("preloader_atags_address"))
+                        and meta.get("ramdisk_offset") == "0x9a0000"
+                    )
+                )
+                payload_ok = (
+                    isinstance(meta.get("bundle_size"), int)
+                    and isinstance(meta.get("bundle_sha256"), str)
+                    and cand.stat().st_size == meta["bundle_size"]
+                    and hashlib.sha256(cand.read_bytes()).hexdigest() == meta["bundle_sha256"]
+                )
+                raw_ro = meta.get("readonly")
+                ro_ok = (
+                    isinstance(raw_ro, bool)
+                    and raw_ro == readonly
+                    and not any(k != "readonly" and k.lower() == "readonly" for k in meta)
+                )
                 if (
                     manifest_product == board
-                    and bool(meta.get("readonly", False)) == readonly
+                    and ro_ok
+                    and lk_match
+                    and capture_ok
+                    and payload_ok
                     and (not expected_kernel_sha or meta.get("kernel_sha256") == expected_kernel_sha)
                     and (not expected_ramdisk_sha or meta.get("ramdisk_sha256") == expected_ramdisk_sha)
                 ):
@@ -519,6 +562,9 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
                     "Could not download verified stock kernel from Amazon OTA CDN")
     python_path = ensure_python_packages(python_path, [("keystone", "keystone-engine")], bundle)
     out_bundle = bundle / candidates[0]
+    out_meta = out_bundle.with_suffix(".json")
+    stage_bundle = out_bundle.with_name(f"{out_bundle.stem}.staging-{os.getpid()}.bin")
+    stage_meta = stage_bundle.with_suffix(".json")
     print(f"Assembling RAM recovery bundle locally: {out_bundle.name}", flush=True)
     build_cmd = [
         python_path, str(bundle / "tools/build_echo_fastboot.py"),
@@ -527,16 +573,31 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
         "--slot", "b",
         "--board", board,
         "--lk-loader",
-        "--output", str(out_bundle),
+        "--output", str(stage_bundle),
     ]
     if readonly:
         build_cmd.append("--readonly")
-    run_checked(build_cmd, "Could not build Fastboot RAM recovery bundle")
-    if board == "crumpet" and not readonly:
-        run_checked([
-            python_path, str(bundle / "tools/device_data.py"),
-            "--bundle", str(out_bundle),
-        ], "Could not instrument Fastboot RAM recovery bundle for device-data capture")
+    if target_lk is not None:
+        build_cmd += ["--lk-build", target_lk]
+    try:
+        run_checked(build_cmd, "Could not build Fastboot RAM recovery bundle")
+        if board == "crumpet" and not readonly:
+            data_cmd = [
+                python_path, str(bundle / "tools/device_data.py"),
+                "--bundle", str(stage_bundle),
+            ]
+            if target_lk is not None:
+                data_cmd += ["--lk-build", target_lk]
+            run_checked(data_cmd, "Could not instrument Fastboot RAM recovery bundle for device-data capture")
+        os.replace(stage_bundle, out_bundle)
+        os.replace(stage_meta, out_meta)
+    finally:
+        for leftover in (stage_bundle, stage_meta):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
     return out_bundle
 
 
@@ -728,6 +789,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
 
         step = "Fastboot and recovery"
         detected_board: Optional[str] = None
+        detected_lk_build: Optional[str] = None
         fastboot_diag: Optional[Dict] = None
         devices = get_adb_devices(adb_path)
         if not any(state == "recovery" for _, state in devices):
@@ -783,11 +845,17 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                             print("No data was written to the device. You can share device-report.txt (serial/MAC redacted).", flush=True)
                             return
                         detected_board = fb_info["board"]
+                        detected_lk_build = lk_profiles.normalize_build(
+                            fb_info.get("lk_build_desc") or fb_info.get("expected_lk_build")
+                        )
                         step = "Start RAM recovery"
                     else:
-                        detected_board = detect_fastboot_board(python_path, args, bundle)
-                    print(f"Detected Fastboot board: {detected_board}.", flush=True)
-                    recovery_bundle = ensure_recovery_bundle(python_path, args, detected_board, bundle, readonly=bool(args.backup_only))
+                        detected_board, detected_lk_build = detect_fastboot_target(python_path, args, bundle)
+                    print(f"Detected Fastboot board: {detected_board}, LK build: {detected_lk_build}.", flush=True)
+                    recovery_bundle = ensure_recovery_bundle(
+                        python_path, args, detected_board, bundle,
+                        readonly=bool(args.backup_only), lk_build=detected_lk_build,
+                    )
                     runner_cmd = [
                         python_path,
                         str(bundle / "tools/run_echo_fastboot.py"),
@@ -795,6 +863,8 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                         "--adb", adb_path,
                         "--execute",
                     ]
+                    if args.backup_only:
+                        runner_cmd.append("--readonly")
                     if args.libusb_dir:
                         runner_cmd += ["--libusb-dir", str(args.libusb_dir.resolve())]
                     print("Starting RAM recovery through Fastboot. Waiting for the USB ADB connection (up to 120 seconds).", flush=True)

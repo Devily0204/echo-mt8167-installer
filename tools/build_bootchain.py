@@ -186,7 +186,8 @@ def firmware_dtb(boot, device_data=None):
 
 
 def inputs(device_data=None, *, donor_preloader=None, oem_code=None, stock_pvt_dtb=None,
-           donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
+           donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00,
+           lk_body_size=233532, lk_offset=0x100000):
     if device_data is None or device_data.get("meid") is None:
         raise ValueError("original MEID source remains unqualified; a dummy MEID requires explicit opt-in")
     oem = oem_code if oem_code is not None else device_data.get("oem_code")
@@ -197,23 +198,31 @@ def inputs(device_data=None, *, donor_preloader=None, oem_code=None, stock_pvt_d
     compatible = _resolve_board_compatible(device_data)
     if stock_pvt_dtb is None:
         stock_pvt_dtb = load_stock_dtb(compatible, donor_dir=donor_dir)
-    bridge = select_firmware_bridge(tee2_atf_size)
+    if len(oem) != STOCK_REF["oem_code_size"]:
+        raise ValueError(
+            f"unexpected OEM preloader code length: {len(oem)} (expected {STOCK_REF['oem_code_size']})"
+        )
+    bridge = select_firmware_bridge(tee2_atf_size, tee2_tee_size, oem_code_sha256=sha(oem))
     meid = device_data["meid"]
     dtb, initrd_end = firmware_dtb(stock_pvt_dtb, device_data)
     return dict(dtb=dtb, initrd_end_offset=initrd_end, bridge=bytes(bridge),
                 oem=oem, meid=meid, donor=donor_preloader,
                 atf_size=tee2_atf_size, tee_size=tee2_tee_size,
+                lk_body_size=lk_body_size, lk_offset=lk_offset,
                 board_compatible=compatible)
 
 
 def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_code=None, stock_pvt_dtb=None,
-          donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
+          donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00,
+          lk_body_size=233532, lk_offset=0x100000):
     config = inputs(device_data, donor_preloader=donor_preloader, oem_code=oem_code,
                     stock_pvt_dtb=stock_pvt_dtb, donor_dir=donor_dir,
-                    tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size)
+                    tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size,
+                    lk_body_size=lk_body_size, lk_offset=lk_offset)
     if fastboot_args is not None:
         config["fastboot_args"] = fastboot_args
-    stage = slot_loader.build(firmware=config, uart=True)
+    stage = slot_loader.build(firmware=config, uart=True,
+                              lk_body_size=lk_body_size, lk_offset=lk_offset)
     assert len(stage) == 0x40000
     package_end = slot_loader.FIRMWARE_OEM_OFFSET + len(config["oem"])
     if fastboot_args is not None:
@@ -290,6 +299,9 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
                     required_install_writes=["mtd0", "TEE1 blocks 0,1,2,3,4,11"],
                     source="tools/slot_loader.py")
     manifest["button_fastboot_requested"] = fastboot_args is not None
+    if fastboot_args is not None:
+        manifest["lk_body_size"] = lk_body_size
+        manifest["lk_offset"] = hex(lk_offset)
     manifest["source_sha256"] = {path.name: sha(path.read_bytes()) for path in
                                  (Path(__file__), SOURCE / "slot_loader.py", SOURCE / "firmware_dtb.py", SOURCE / "lk_bootargs.py")}
     manifest.update(dummy_meid_test=config["meid"] == b"EchoMuseDummyID1",
@@ -300,7 +312,8 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
 
 def write_candidate(output, device_data=None, tee1=None, fastboot_args=None, *,
                     donor_preloader=None, donor_atf=None, oem_code=None, stock_pvt_dtb=None,
-                    donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00):
+                    donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00,
+                    lk_body_size=233532, lk_offset=0x100000):
     if donor_preloader is None or donor_atf is None:
         loaded_pl, loaded_atf = donor_ota.load_donor_pair(donor_dir=donor_dir)
         donor_preloader = loaded_pl if donor_preloader is None else donor_preloader
@@ -309,6 +322,7 @@ def write_candidate(output, device_data=None, tee1=None, fastboot_args=None, *,
         device_data, fastboot_args,
         donor_preloader=donor_preloader, oem_code=oem_code, stock_pvt_dtb=stock_pvt_dtb,
         donor_dir=donor_dir, tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size,
+        lk_body_size=lk_body_size, lk_offset=lk_offset,
     )
     manifest["tee2_atf_size"] = hex(tee2_atf_size)
     manifest["tee2_tee_size"] = hex(tee2_tee_size)
@@ -345,10 +359,15 @@ def main():
     parser.add_argument("--donor-dir", type=Path, help="directory containing verified NS6548 donor files")
     parser.add_argument("--donor-ota", type=Path, help="local Fire OS 6.5.4.8 (NS6548/3252) OTA file")
     parser.add_argument("--download-donor", action="store_true", help="download NS6548 donor ranges from Amazon's official OTA URL")
+    parser.add_argument("--lk-image", type=Path, help="this unit's qualified stock LK partition image (lk_a or lk_b)")
+    parser.add_argument("--lk-offset", default="0x100000", help="NAND offset of --lk-image (0x100000 for lk_a, 0x280000 for lk_b)")
     args = parser.parse_args()
     if args.output.resolve() == OUTPUT.resolve():
         parser.error("per-device builds require a separate --output directory")
     from device_data import load_device_data, DUMMY_MEID
+    from firmware_profile import get_stock_profiles
+    import install_bootchain
+    import lk_profiles
     device_data = load_device_data(args.device_data)
     if args.dummy_meid:
         device_data.update(meid=DUMMY_MEID, meid_source="explicit software dummy EchoMuseDummyID1")
@@ -356,14 +375,42 @@ def main():
         donor_dir=args.donor_dir, donor_ota=args.donor_ota,
         download=args.download_donor, cache_dir=DEFAULT_DONOR_CACHE,
     )
-    oem_code = extract_oem_code_from_boot0(args.stock_boot0.read_bytes())
+    boot0_bytes = args.stock_boot0.read_bytes()
+    tee1_bytes = args.tee1.read_bytes()
+    matched_profiles = [
+        prof for prof in get_stock_profiles()
+        if install_bootchain.is_stock_bootchain(boot0_bytes, tee1_bytes, profile=prof)
+    ]
+    if len(matched_profiles) != 1:
+        raise ValueError(
+            "standalone build_bootchain requires --stock-boot0 and --tee1 matching exactly one "
+            f"qualified stock profile (matched {len(matched_profiles)})"
+        )
+    stock_profile = matched_profiles[0]
+    oem_code = extract_oem_code_from_boot0(boot0_bytes, expected_sha=stock_profile["oem_code_sha256"])
+    lk_offset = int(args.lk_offset, 0)
+    if args.lk_image is not None:
+        lk_profile = lk_profiles.find_profile_for_lk(args.lk_image.read_bytes(), "crumpet")
+        if lk_profile is None:
+            raise ValueError("--lk-image is not a qualified full-partition Crumpet LK image")
+        lk_body_size = lk_profile.body_size
+    elif stock_profile["name"] in ("ns6548", "ns6555"):
+        raise ValueError(
+            f"profile {stock_profile['name']!r} requires --lk-image (and --lk-offset if lk_b) "
+            "so button Fastboot pins the exact LK body size"
+        )
+    else:
+        lk_body_size = STOCK_REF["lk_body_size"]
     fastboot_args = args.fastboot_args.read_bytes() if args.fastboot_args else None
     if fastboot_args is None and "preloader_atags" in device_data:
         from lk_bootargs import prepare
         fastboot_args = prepare(device_data["preloader_atags"])
     manifest = write_candidate(
-        args.output, device_data, tee1=args.tee1.read_bytes(), fastboot_args=fastboot_args,
+        args.output, device_data, tee1=tee1_bytes, fastboot_args=fastboot_args,
         donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
+        tee2_atf_size=stock_profile["tee2_atf_size"],
+        tee2_tee_size=stock_profile["tee2_tee_size"],
+        lk_body_size=lk_body_size, lk_offset=lk_offset,
     )
     print(json.dumps(manifest, indent=2))
 
