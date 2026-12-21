@@ -387,6 +387,7 @@ class TestInstallCrumpetWizard(unittest.TestCase):
         self.assertIn("status -eq 'needs_reboot'", ps1)
         # Only Mode 0 ($BackupOnly: run_echo_fastboot, build_echo_fastboot, backup_device, finish_install) should pass --readonly
         self.assertEqual(ps1.count("'--readonly'"), 4)
+        self.assertIn("if ($BackupOnly) { $runnerArgs += @('--readonly') }", ps1)
         mode2_overlay_ps1 = ps1.split("if ($BootchainOnly -and $otaBlockMode -eq 'overlay') {", 1)[1].split("} elseif ($BootchainOnly) {", 1)[0]
         mode2_section = ps1.split("elseif ($BootchainOnly) {", 2)[-1].split("elseif ($RootAdb)", 1)[0]
         mode3_ps1 = ps1.split("} elseif ($RootAdb) {", 3)[-1].split("\n    } else {", 1)[0]

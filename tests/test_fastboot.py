@@ -279,7 +279,7 @@ class ProtocolChecks(unittest.TestCase):
                     self.assertEqual(captured["expected_lk_build"], per_board_lk[expected])
             for bad_product in (None, "", "UNKNOWN", 123):
                 with self.subTest(bad_product=bad_product):
-                    meta = dict(base_meta)
+                    meta = dict(base_meta, lk_build=lk.EXPECTED_LK_BUILD)
                     if bad_product is not None:
                         meta["target_product"] = bad_product
                     path.with_suffix(".json").write_text(json.dumps(meta))
