@@ -141,7 +141,7 @@ def select_stock_profile(current, tee1, tee2, donor=None, *, allow_patched=False
     pairs the NS6566/NS6571 preloader with the NS6561 TEE1/TEE2). Disambiguate
     strictly against Boot0 and TEE1 (stock, or already-patched under --ensure).
     """
-    from firmware_profile import get_stock_profiles
+    from firmware_profile import canonical_boot0_tail, get_stock_profiles
     candidates = match_tee2_profiles(tee2)
     validate_boot_layout(current)
     stock_matches = [
@@ -170,7 +170,7 @@ def select_stock_profile(current, tee1, tee2, donor=None, *, allow_patched=False
             raise ValueError(f"ambiguous patched bootchain profile match ({names}); refusing writes")
 
     tee2_names = "/".join(p["name"] for p, _ in candidates)
-    tail_sha = sha(current[0x8000:])
+    tail_sha = sha(canonical_boot0_tail(current))
     pl_names = [p["name"] for p in get_stock_profiles() if p["boot0_tail_sha256"] == tail_sha]
     if pl_names:
         raise ValueError(
@@ -393,11 +393,11 @@ def is_stock_with_leftover_block11(current, tee1, *, profile=None, expected_seri
     """Return True iff Boot0 and TEE1 blocks 0..4 match a qualified stock profile
     and ONLY TEE1 block 11 holds a verified leftover slot_loader stage.
     """
-    from firmware_profile import STOCK_REF, get_stock_profiles
+    from firmware_profile import STOCK_REF, canonical_boot0_tail, get_stock_profiles
     validate_boot_layout(current)
     prof = profile if profile is not None else get_stock_profiles()[0]
     if (sha(current[:0x2000]) != STOCK_REF["boot0_brlyt_sha256"]
-            or sha(current[0x8000:]) != prof["boot0_tail_sha256"]
+            or sha(canonical_boot0_tail(current)) != prof["boot0_tail_sha256"]
             or len(tee1) != STOCK_REF["tee1_size"]):
         return False
     block_hashes = prof["tee1_blocks_sha256"]
@@ -409,11 +409,11 @@ def is_stock_with_leftover_block11(current, tee1, *, profile=None, expected_seri
 
 
 def is_stock_bootchain(current, tee1, *, profile=None):
-    from firmware_profile import STOCK_REF, TEE1_BLOCKS, get_stock_profiles
+    from firmware_profile import STOCK_REF, TEE1_BLOCKS, canonical_boot0_tail, get_stock_profiles
     validate_boot_layout(current)
     prof = profile if profile is not None else get_stock_profiles()[0]
     if (sha(current[:0x2000]) != STOCK_REF["boot0_brlyt_sha256"]
-            or sha(current[0x8000:]) != prof["boot0_tail_sha256"]
+            or sha(canonical_boot0_tail(current)) != prof["boot0_tail_sha256"]
             or len(tee1) != STOCK_REF["tee1_size"]):
         return False
     block_hashes = prof["tee1_blocks_sha256"]
@@ -422,7 +422,7 @@ def is_stock_bootchain(current, tee1, *, profile=None):
 
 def device_preloader(current, tee1, donor=None, *, allow_patched=False, profile=None):
     import donor_ota
-    from firmware_profile import STOCK_REF, get_stock_profiles
+    from firmware_profile import STOCK_REF, canonical_boot0_after_donor, get_stock_profiles
     validate_boot_layout(current)
     prof = profile if profile is not None else get_stock_profiles()[0]
     if donor is None:
@@ -438,19 +438,21 @@ def device_preloader(current, tee1, donor=None, *, allow_patched=False, profile=
         return current[:0x8000] + donor[0x8000:end] + current[end:]
     if (allow_patched
             and current[0x8000:end] == donor[0x8000:end]
-            and sha(current[end:]) == prof["boot0_after_donor_sha256"]):
+            and (sha(current[end:]) == prof["boot0_after_donor_sha256"]
+                 or sha(canonical_boot0_after_donor(current, end, prof.get("boot0_gfh_end"))) == prof["boot0_after_donor_sha256"])):
         return current[:0x8000] + donor[0x8000:end] + current[end:]
     raise ValueError("installation requires the qualified stock preloader and TEE1")
 
 
 def extract_oem_code(current, tee1, *, allow_patched=False, profile=None):
     from firmware_profile import (
+        canonical_boot0_tail,
         extract_oem_code_from_boot0,
         extract_oem_code_from_patched_tee1,
         get_stock_profiles,
     )
     prof = profile if profile is not None else get_stock_profiles()[0]
-    if sha(current[0x8000:]) == prof["boot0_tail_sha256"]:
+    if sha(canonical_boot0_tail(current)) == prof["boot0_tail_sha256"]:
         return extract_oem_code_from_boot0(current, expected_sha=prof["oem_code_sha256"])
     if allow_patched:
         return extract_oem_code_from_patched_tee1(tee1, expected_sha=prof["oem_code_sha256"])
@@ -670,10 +672,13 @@ def install(args):
     for name, block in [("tee1", n) for n in (11, 4, 3, 2, 1, 0)] + [("brhgptpl_0", 0)]:
         offset = block * BLOCK
         new = preloader if name == "brhgptpl_0" else new_tee1[offset:offset + BLOCK]
-        item = dict(name=f"{name}-block{block}", device=devices[name],
-                    offset=offset, new=new, old=backups[name][offset:offset + BLOCK])
+        old = backups[name][offset:offset + BLOCK]
         if len(new) != BLOCK:
             raise ValueError("wrong candidate block length")
+        if new == old:
+            continue
+        item = dict(name=f"{name}-block{block}", device=devices[name],
+                    offset=offset, new=new, old=old)
         shell(BACKEND, "check", item["device"], offset, BLOCK)
         for kind in ("new", "old"):
             (work / f'{item["name"]}-{kind}.bin').write_bytes(item[kind])

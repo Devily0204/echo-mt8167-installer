@@ -16,6 +16,7 @@
   },
   "stock_reference": {
     "boot0_brlyt_sha256": "a3f0a02da35987144da0b011d79c25e82ea53eb8106021fb96c994c029aa22a0",
+    "boot0_gfh_end": 182916,
     "boot0_tail_sha256": "acf70b4852c7efc0c09de8776cbe9b5d555003e0e1622692f9bed180f01ea8a9",
     "boot0_after_donor_sha256": "bce7d4c01f5062bdb48159d467f9bbdbc2e2acfe72d31b4a24c4e951670ea074",
     "oem_code_offset": 33536,
@@ -52,6 +53,7 @@
     {
       "name": "ns6571",
       "description": "Fire OS NS6571/6176 through NS65751/8888",
+      "boot0_gfh_end": 182916,
       "boot0_tail_sha256": "acf70b4852c7efc0c09de8776cbe9b5d555003e0e1622692f9bed180f01ea8a9",
       "boot0_after_donor_sha256": "bce7d4c01f5062bdb48159d467f9bbdbc2e2acfe72d31b4a24c4e951670ea074",
       "oem_code_sha256": "c9c9da590777086f95c12ef7471dfc333bd1b6f5c5e7cf512223394e91327cc7",
@@ -73,6 +75,7 @@
     {
       "name": "ns6566",
       "description": "Fire OS NS6566/6813 through NS6570/6086",
+      "boot0_gfh_end": 182916,
       "boot0_tail_sha256": "acf70b4852c7efc0c09de8776cbe9b5d555003e0e1622692f9bed180f01ea8a9",
       "boot0_after_donor_sha256": "bce7d4c01f5062bdb48159d467f9bbdbc2e2acfe72d31b4a24c4e951670ea074",
       "oem_code_sha256": "c9c9da590777086f95c12ef7471dfc333bd1b6f5c5e7cf512223394e91327cc7",
@@ -94,6 +97,7 @@
     {
       "name": "ns6565",
       "description": "Fire OS NS6565 (ns6566/ns6571 preloader + ns6561 TEE1/TEE2)",
+      "boot0_gfh_end": 182916,
       "boot0_tail_sha256": "acf70b4852c7efc0c09de8776cbe9b5d555003e0e1622692f9bed180f01ea8a9",
       "boot0_after_donor_sha256": "bce7d4c01f5062bdb48159d467f9bbdbc2e2acfe72d31b4a24c4e951670ea074",
       "oem_code_sha256": "c9c9da590777086f95c12ef7471dfc333bd1b6f5c5e7cf512223394e91327cc7",
@@ -115,6 +119,7 @@
     {
       "name": "ns6561",
       "description": "Fire OS NS6561/4955",
+      "boot0_gfh_end": 182916,
       "boot0_tail_sha256": "d0650f4839b885da4c2f81054d2938067b691c8a7e09413d64339ed0ddc575ca",
       "boot0_after_donor_sha256": "add1bc4a9f6b0890dbe43d6e1764ad59242547e82579c2b62fcbece918d4255a",
       "oem_code_sha256": "6f242ad255ba51ac92d992af5dd9104fd386a98a5c23543ad6b55ae5186512a2",
@@ -136,6 +141,7 @@
     {
       "name": "ns6548",
       "description": "Fire OS NS6548/3252",
+      "boot0_gfh_end": 182416,
       "boot0_tail_sha256": "2cf5e9dc630ca4ac218be3de4025be3847f05b67b09af92a07874283445c9d4b",
       "boot0_after_donor_sha256": "c16e9ba4bf899767325e69fe19a1ba67a7c1ca88a0fe08a1806b7a24482e2f3e",
       "oem_code_sha256": "6a79c5a7ac2022b35f51d5fb4fc5f012209d4375b2f405d56bfbef6281c533fe",
@@ -157,6 +163,7 @@
     {
       "name": "ns6555",
       "description": "Fire OS NS6555/4307 through NS6559/4660",
+      "boot0_gfh_end": 182560,
       "boot0_tail_sha256": "af61364a82a0ffa32d2db068885d39750e00694083320722f2b506e7a4b09a87",
       "boot0_after_donor_sha256": "29751a5a977da32bdfb9d897b9374ef5787e98e69615f5299fb13937358e6dad",
       "oem_code_sha256": "7dc50818068a01fb022e363166d64c2a299ff3d9e20437db271deb359f34ae1e",

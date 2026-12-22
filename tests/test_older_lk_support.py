@@ -701,6 +701,7 @@ class BootchainProfileTests(unittest.TestCase):
         profiles = {p["name"]: p for p in firmware_profile.get_stock_profiles()}
         expected = {
             "ns6548": {
+                "boot0_gfh_end": 0x2C890,
                 "boot0_tail_sha256": "2cf5e9dc630ca4ac218be3de4025be3847f05b67b09af92a07874283445c9d4b",
                 "boot0_after_donor_sha256": "c16e9ba4bf899767325e69fe19a1ba67a7c1ca88a0fe08a1806b7a24482e2f3e",
                 "oem_code_sha256": "6a79c5a7ac2022b35f51d5fb4fc5f012209d4375b2f405d56bfbef6281c533fe",
@@ -708,6 +709,7 @@ class BootchainProfileTests(unittest.TestCase):
                 "tee2_tee_sha256": "0b8551de24dd9dc4c9cbfad73316ef9fbe12fe50ce003e01fd9c30a6590fcd96",
             },
             "ns6555": {
+                "boot0_gfh_end": 0x2C920,
                 "boot0_tail_sha256": "af61364a82a0ffa32d2db068885d39750e00694083320722f2b506e7a4b09a87",
                 "boot0_after_donor_sha256": "29751a5a977da32bdfb9d897b9374ef5787e98e69615f5299fb13937358e6dad",
                 "oem_code_sha256": "7dc50818068a01fb022e363166d64c2a299ff3d9e20437db271deb359f34ae1e",
@@ -715,6 +717,7 @@ class BootchainProfileTests(unittest.TestCase):
                 "tee2_atf_sha256": "830798ba8fe05562c2a69f704334ce7bb14fd8e10e68576ce2dd3087de512816",
             },
         }
+        self.assertEqual(profiles["ns6571"]["boot0_gfh_end"], 0x2CA84)
         for name, fields in expected.items():
             self.assertIn(name, profiles)
             for key, value in fields.items():
@@ -1023,6 +1026,241 @@ class BootchainProfileTests(unittest.TestCase):
                      captured["lk_body_size"], captured["lk_offset"]),
                     (prof_old["tee2_atf_size"], prof_old["tee2_tee_size"], 232680, 0x280000),
                 )
+
+    def test_boot0_erased_nand_trailing_padding_acceptance_and_rejection(self):
+        # Synthetic 256 KiB Boot0 with signed-style MTK GFH header ("MMM\x01") at 0x8000.
+        # Models NS6548 (gfh_end == donor_end == 0x2c890) and NS6571 (gfh_end == 0x2ca84 > donor_end).
+        donor_end = 0x2C890
+        donor = bytearray(0x2D000)
+        donor[0x8000:0x8004] = b"MMM\x01"
+        struct.pack_into("<I", donor, 0x8020, donor_end - 0x8000)
+        donor[0x8300:donor_end] = b"\x5A" * (donor_end - 0x8300)
+        donor = bytes(donor)
+
+        def make_boot0(gfh_end, fill_byte, *, ff_from=None):
+            buf = bytearray(0x40000)
+            buf[0x8000:0x8004] = b"MMM\x01"
+            struct.pack_into("<I", buf, 0x8020, gfh_end - 0x8000)
+            buf[0x8300:gfh_end] = bytes([fill_byte]) * (gfh_end - 0x8300)
+            if ff_from is not None:
+                buf[ff_from:] = b"\xff" * (0x40000 - ff_from)
+            return bytes(buf)
+
+        tee1 = bytearray(firmware_profile.STOCK_REF["tee1_size"])
+        tee1_hashes = {str(n): hashlib.sha256(tee1[n * 0x40000:(n + 1) * 0x40000]).hexdigest()
+                       for n in firmware_profile.TEE1_BLOCKS}
+        tee1 = bytes(tee1)
+        brlyt_sha = hashlib.sha256(bytes(0x2000)).hexdigest()
+
+        for name, gfh_end, fill in (("ns6548_like", 0x2C890, 0x5A), ("ns6571_like", 0x2CA84, 0xA5)):
+            boot0_ota = make_boot0(gfh_end, fill)
+            boot0_ff_sector = make_boot0(gfh_end, fill, ff_from=0x2CC00)
+            boot0_ff_gfh = make_boot0(gfh_end, fill, ff_from=gfh_end)
+            prof = {
+                "name": name,
+                "boot0_gfh_end": gfh_end,
+                "boot0_tail_sha256": hashlib.sha256(boot0_ota[0x8000:]).hexdigest(),
+                "boot0_after_donor_sha256": hashlib.sha256(boot0_ota[donor_end:]).hexdigest(),
+                "oem_code_sha256": hashlib.sha256(boot0_ota[0x8300:0x2D000]).hexdigest(),
+                "tee1_blocks_sha256": tee1_hashes,
+            }
+            with self.subTest(profile=name), \
+                    patch.dict(firmware_profile.STOCK_REF, {"boot0_brlyt_sha256": brlyt_sha}), \
+                    patch.object(bootchain, "validate_boot_layout"), \
+                    patch.object(bootchain, "match_tee2_profiles", return_value=[(prof, {"tee2_ok": True})]):
+                for variant in (boot0_ota, boot0_ff_sector, boot0_ff_gfh):
+                    self.assertEqual(firmware_profile.canonical_boot0_tail(variant), boot0_ota[0x8000:])
+                    self.assertTrue(bootchain.is_stock_bootchain(variant, tee1, profile=prof))
+                    selected_prof, _ = bootchain.select_stock_profile(variant, tee1, b"", donor=donor)
+                    self.assertEqual(selected_prof["name"], name)
+                    oem = bootchain.extract_oem_code(variant, tee1, profile=prof)
+                    self.assertEqual(oem, boot0_ota[0x8300:0x2D000])
+                    patched = bootchain.device_preloader(variant, tee1, donor=donor, profile=prof)
+                    self.assertEqual(patched[:0x8000], variant[:0x8000])
+                    self.assertEqual(patched[0x8000:donor_end], donor[0x8000:donor_end])
+                    self.assertEqual(patched[donor_end:], variant[donor_end:])
+                    # Repeat --ensure with modified TEE1 (carrying embedded OEM) recognizes patched Boot0
+                    # through both device_preloader() and select_stock_profile(..., allow_patched=True).
+                    patched_tee1 = bytearray(tee1)
+                    patched_tee1[0] = 0x11
+                    patched_tee1[0x2C0000 + 0x16000:0x2C0000 + 0x16000 + len(oem)] = oem
+                    patched_tee1 = bytes(patched_tee1)
+                    self.assertEqual(
+                        bootchain.device_preloader(patched, patched_tee1, donor=donor,
+                                                   allow_patched=True, profile=prof),
+                        patched,
+                    )
+                    sel_patched, _ = bootchain.select_stock_profile(
+                        patched, patched_tee1, b"", donor=donor, allow_patched=True)
+                    self.assertEqual(sel_patched["name"], name)
+
+                # Short 0x2D000 Boot0 image extraction also normalizes erased trailing padding consistently.
+                short_ff = boot0_ff_sector[:0x2D000]
+                self.assertEqual(
+                    firmware_profile.extract_oem_code_from_boot0(short_ff, expected_sha=prof["oem_code_sha256"]),
+                    boot0_ota[0x8300:0x2D000],
+                )
+                bad_short = bytearray(short_ff)
+                bad_short[0x2CE00] = 0x42
+                with self.assertRaisesRegex(ValueError, "Boot0 OEM preloader code hash mismatch"):
+                    firmware_profile.extract_oem_code_from_boot0(bytes(bad_short), expected_sha=prof["oem_code_sha256"])
+
+                # Fail-closed negative cases: non-monotonic 0xFF before 0x00, foreign trailing byte,
+                # 1-bit flip inside GFH body, forged GFH length, and tampered post-donor bytes.
+                non_mono = bytearray(boot0_ff_sector)
+                non_mono[0x3FFFF] = 0x00
+                foreign_tail = bytearray(boot0_ff_sector)
+                foreign_tail[0x30000] = 0x42
+                body_flip = bytearray(boot0_ff_sector)
+                body_flip[0x8300] ^= 0x01
+                forged_len = bytearray(boot0_ff_sector)
+                struct.pack_into("<I", forged_len, 0x8020, (gfh_end - 0x100) - 0x8000)
+                for bad_label, bad in (("non_monotonic", bytes(non_mono)), ("foreign_tail", bytes(foreign_tail)),
+                                       ("body_flip", bytes(body_flip)), ("forged_gfh_len", bytes(forged_len))):
+                    with self.subTest(profile=name, bad=bad_label):
+                        self.assertFalse(bootchain.is_stock_bootchain(bad, tee1, profile=prof))
+                        with self.assertRaisesRegex(ValueError, "Boot0 OEM preloader code hash mismatch"):
+                            firmware_profile.extract_oem_code_from_boot0(bad, expected_sha=prof["oem_code_sha256"])
+
+                # Already-patched Boot0 with foreign trailing byte, non-monotonic 0xFF, or missing boot0_gfh_end
+                # must fail closed.
+                patched_ff = bootchain.device_preloader(boot0_ff_sector, tee1, donor=donor, profile=prof)
+                patched_tee1 = b"\x11" + tee1[1:]
+                for bad_off, bad_val in ((0x30000, 0x42), (0x3FFFF, 0x00)):
+                    bad_patched = bytearray(patched_ff)
+                    bad_patched[bad_off] = bad_val
+                    with self.assertRaisesRegex(ValueError, "qualified stock preloader"):
+                        bootchain.device_preloader(bytes(bad_patched), patched_tee1, donor=donor,
+                                                   allow_patched=True, profile=prof)
+                with self.assertRaisesRegex(ValueError, "qualified stock preloader"):
+                    bootchain.device_preloader(patched_ff, patched_tee1, donor=donor,
+                                               allow_patched=True, profile=_without(prof, "boot0_gfh_end"))
+                if gfh_end > donor_end:
+                    # Tampering with preserved OEM tail bytes between donor_end and gfh_end must fail closed.
+                    bad_tail = bytearray(patched_ff)
+                    bad_tail[donor_end] ^= 0x01
+                    with self.assertRaisesRegex(ValueError, "qualified stock preloader"):
+                        bootchain.device_preloader(bytes(bad_tail), patched_tee1, donor=donor,
+                                                   allow_patched=True, profile=prof)
+
+        # Boundary test: even if a profile's active OEM tail ends in 0x00 right at gfh_end - 1,
+        # flipping that byte to 0xFF must NOT be stripped across boot0_gfh_end!
+        boundary_end = 0x2CA84
+        boot0_zero_end = bytearray(make_boot0(boundary_end, 0xA5))
+        boot0_zero_end[boundary_end - 1] = 0x00
+        boot0_zero_end = bytes(boot0_zero_end)
+        prof_zero_end = {
+            "name": "zero_end_boundary", "boot0_gfh_end": boundary_end,
+            "boot0_tail_sha256": hashlib.sha256(boot0_zero_end[0x8000:]).hexdigest(),
+            "boot0_after_donor_sha256": hashlib.sha256(boot0_zero_end[donor_end:]).hexdigest(),
+            "oem_code_sha256": hashlib.sha256(boot0_zero_end[0x8300:0x2D000]).hexdigest(),
+            "tee1_blocks_sha256": tee1_hashes,
+        }
+        with patch.dict(firmware_profile.STOCK_REF, {"boot0_brlyt_sha256": brlyt_sha}), \
+                patch.object(bootchain, "validate_boot_layout"):
+            patched_ok = bytearray(bootchain.device_preloader(boot0_zero_end, tee1, donor=donor, profile=prof_zero_end))
+            patched_ok[0x2CC00:] = b"\xff" * (0x40000 - 0x2CC00)
+            self.assertEqual(
+                bootchain.device_preloader(bytes(patched_ok), b"\x11" + tee1[1:], donor=donor,
+                                           allow_patched=True, profile=prof_zero_end),
+                bytes(patched_ok),
+            )
+            # Flipping active byte at boundary_end - 1 from 0x00 to 0xFF must be rejected!
+            corrupted_boundary = bytearray(patched_ok)
+            corrupted_boundary[boundary_end - 1:0x2CC00] = b"\xff" * (0x2CC00 - (boundary_end - 1))
+            with self.assertRaisesRegex(ValueError, "qualified stock preloader"):
+                bootchain.device_preloader(bytes(corrupted_boundary), b"\x11" + tee1[1:], donor=donor,
+                                           allow_patched=True, profile=prof_zero_end)
+
+        # Unchanged-region skipping: on NS6548 (where preloader == current), install() must skip
+        # brhgptpl_0-block0 completely (zero NAND erase/write on mtd0) while still verifying full readback.
+        ns48_boot0 = make_boot0(donor_end, 0x5A, ff_from=0x2CC00)
+        sizes = {k: firmware_profile.REQUIRED_PARTITIONS[k][1] for k in ("brhgptpl_0", "tee1", "tee2")}
+        mtd_nums = {"brhgptpl_0": 0, "lk_a": 2, "lk_b": 3, "idme_nand": 4, "misc": 8,
+                    "tee1": 12, "boot_a": 13, "tee2": 14, "boot_b": 15}
+        mtd_table = "".join(f'mtd{mtd_nums[n]}: {sz:08x} 00040000 "{n}"\n'
+                            for n, (_, sz) in firmware_profile.REQUIRED_PARTITIONS.items())
+        written_devs, cat_devs = [], []
+        with tempfile.TemporaryDirectory() as folder:
+            td = Path(folder)
+            helper_bytes = b"HELPER"
+            (td / "recovery-tools.json").write_text(
+                json.dumps({"crumpet-bootchain_sha256": hashlib.sha256(helper_bytes).hexdigest()}))
+            state = {"boot0": ns48_boot0, "tee1": tee1}
+            staged = {}
+            dev_sizes = {"/dev/mtd/mtd0": sizes["brhgptpl_0"], "/dev/mtd/mtd12": sizes["tee1"],
+                         "/dev/mtd/mtd14": sizes["tee2"]}
+
+            def fake_write_cand(output, _data, tee1=None, **_kw):
+                output.mkdir(parents=True, exist_ok=True)
+                cand = bytearray(tee1)
+                cand[0x2C0000] = 0xAA  # only tee1-block11 changes
+                (output / "tee1_firmware_candidate.bin").write_bytes(cand)
+                return {"ok": True}
+
+            def fake_run(cmd, **_kw):
+                t, out = cmd[3:], b""
+                if t == ["exec-out", "cat", bootchain.BACKEND]:
+                    out = helper_bytes
+                elif t == ["shell", "cat /proc/mtd"]:
+                    out = mtd_table.encode()
+                elif t[0] == "shell" and "info" in t[1]:
+                    out = f"size={dev_sizes[t[1].split()[-1]]} erasesize=262144 writesize=4096\n".encode()
+                elif t[0] == "push":
+                    staged[t[2]] = Path(t[1]).read_bytes()
+                elif t[0] == "shell" and (" check " in t[1] or "rm -f" in t[1]):
+                    pass
+                elif t[0] == "shell" and " write " in t[1]:
+                    _, _, dev, off_s, remote = t[1].split()
+                    written_devs.append(dev)
+                    off, blk = int(off_s, 0), staged[remote]
+                    mv = memoryview(state["tee1"])
+                    state["tee1"] = b"".join((mv[:off], blk, mv[off + len(blk):]))
+                elif t[0] == "shell" and " read " in t[1]:
+                    _, _, dev, off_s, ln_s, remote = t[1].split()
+                    staged[remote] = state["tee1"][int(off_s, 0):int(off_s, 0) + int(ln_s, 0)]
+                elif len(t) == 3 and t[:2] == ["exec-out", "cat"] and t[2] in staged:
+                    out = staged[t[2]]
+                elif len(t) == 3 and t[:2] == ["exec-out", "cat"]:
+                    cat_devs.append(t[2])
+                    out = {"/dev/mtd/mtd0": state["boot0"], "/dev/mtd/mtd12": state["tee1"],
+                           "/dev/mtd/mtd14": bytes(sizes["tee2"]), "/dev/mtd/mtd4": b"IDME"}[t[2]]
+                else:
+                    raise AssertionError(f"unexpected adb call: {cmd}")
+                return SimpleNamespace(stdout=out, stderr=b"", returncode=0)
+
+            ns48_prof = {
+                "name": "ns6548", "boot0_gfh_end": donor_end,
+                "boot0_tail_sha256": hashlib.sha256(make_boot0(donor_end, 0x5A)[0x8000:]).hexdigest(),
+                "boot0_after_donor_sha256": hashlib.sha256(make_boot0(donor_end, 0x5A)[donor_end:]).hexdigest(),
+                "oem_code_sha256": hashlib.sha256(make_boot0(donor_end, 0x5A)[0x8300:0x2D000]).hexdigest(),
+                "tee1_blocks_sha256": tee1_hashes, "tee2_atf_size": 0xE600, "tee2_tee_size": 0x232E00,
+            }
+            args = SimpleNamespace(
+                adb="adb", serial="G090TEST00000001", work=td / "run", execute=True, ensure=True,
+                button_fastboot=False, donor_dir=None, donor_ota=None, download_donor=False,
+            )
+            with patch.dict(firmware_profile.STOCK_REF, {"boot0_brlyt_sha256": brlyt_sha}), \
+                    patch.object(donor_ota, "load_donor_pair", return_value=(donor, self.donor_atf)), \
+                    patch.object(bootchain.subprocess, "run", side_effect=fake_run), \
+                    patch.object(device_data, "collect"), \
+                    patch.object(device_data, "load_device_data",
+                                 return_value={"serial": "G090TEST00000001", "idme": b"IDME", "devinfo": b"D"}), \
+                    patch.object(builder, "write_candidate", side_effect=fake_write_cand), \
+                    patch.multiple(bootchain, ROOT=td, validate_boot_layout=lambda *_a, **_k: None,
+                                   match_tee2_profiles=lambda _t: [(ns48_prof, {"tee2_ok": True})]):
+                bootchain.install(args)
+                plan = json.loads((td / "run/install-plan.json").read_text())
+                self.assertEqual([r["name"] for r in plan["regions"]], ["tee1-block11"])
+                self.assertEqual(written_devs, ["/dev/mtd/mtd12"])
+                self.assertEqual(cat_devs[-2:], ["/dev/mtd/mtd0", "/dev/mtd/mtd12"])
+                # Repeat --ensure recognizes already-installed with 0 writes.
+                written_devs.clear()
+                args.work = td / "run2"
+                bootchain.install(args)
+                plan2 = json.loads((td / "run2/install-plan.json").read_text())
+                self.assertEqual((plan2["bootchain_state"], plan2["regions"], written_devs),
+                                 ("already-installed", [], []))
 
     def test_adbd_manifest_contains_older_crumpet_profiles(self):
         manifest = json.loads((ROOT / "assets/root-adb/manifest.json").read_text())

@@ -313,7 +313,8 @@ class BootchainChecks(unittest.TestCase):
             new_boot0 = device_preloader(stock_boot0, stock_tee1, donor=donor)
             oem = extract_oem_code(stock_boot0, stock_tee1)
             new_tee1 = bytearray(stock_tee1)
-            new_tee1[0:BLOCK] = b"P" * BLOCK
+            for blk in (0, 1, 2, 3, 4):
+                new_tee1[blk * BLOCK:(blk + 1) * BLOCK] = bytes([0x50 + blk]) * BLOCK
             new_tee1[0x2C0000 + 0x16000:0x2C0000 + 0x16000 + len(oem)] = oem
             new_tee1 = bytes(new_tee1)
 

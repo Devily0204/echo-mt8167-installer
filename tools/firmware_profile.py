@@ -101,6 +101,7 @@ def build_block4_bootstrap(donor_preloader: bytes) -> bytes:
 def get_stock_profiles() -> list[dict]:
     primary = {
         "name": "ns6571",
+        "boot0_gfh_end": STOCK_REF["boot0_gfh_end"],
         "boot0_tail_sha256": STOCK_REF["boot0_tail_sha256"],
         "boot0_after_donor_sha256": STOCK_REF["boot0_after_donor_sha256"],
         "oem_code_sha256": DERIVED["oem_code.bin"],
@@ -239,12 +240,54 @@ def select_firmware_bridge(
     return bytes(bridge)
 
 
+def _normalize_erased_tail(data: bytes, pad_start: int) -> bytes:
+    """Normalize a strictly monotonic 0x00* followed by 0xFF* suffix starting at pad_start."""
+    if not 0 <= pad_start <= len(data):
+        return data
+    trailing = data[pad_start:]
+    zero_prefix = trailing.rstrip(b"\xff")
+    if zero_prefix == bytes(len(zero_prefix)):
+        return data[:pad_start] + bytes(len(trailing))
+    return data
+
+
+def canonical_boot0_tail(boot0: bytes) -> bytes:
+    """Return Boot0[0x8000:] with verified trailing erased-NAND (0xFF) padding
+    past the signed MTK GFH preloader end normalized to 0x00.
+
+    OTA-derived profiles expect 0x00 padding to 0x40000, while units whose
+    preloader was written only up to a sector boundary (e.g. 0x2cc00 on
+    NS6548/3252) leave the remaining unwritten flash as 0xFF. Only a monotonic
+    0x00* followed by 0xFF* suffix past the GFH length is normalized; any other
+    bytes or malformed GFH header are returned unchanged so SHA-256 checks fail
+    closed.
+    """
+    if 0x2D000 <= len(boot0) <= BLOCK and boot0[0x8000:0x8004] == b"MMM\x01":
+        gfh_end = 0x8000 + struct.unpack_from("<I", boot0, 0x8020)[0]
+        if 0x8300 < gfh_end <= 0x2D000:
+            return _normalize_erased_tail(boot0[0x8000:], gfh_end - 0x8000)
+    return boot0[0x8000:]
+
+
+def canonical_boot0_after_donor(boot0: bytes, donor_end: int, gfh_end: int | None) -> bytes:
+    """Return Boot0[donor_end:] with trailing erased-NAND (0xFF) padding past
+    the profile's original signed GFH endpoint normalized to 0x00.
+    """
+    after = boot0[donor_end:]
+    if (gfh_end is not None and len(boot0) == BLOCK
+            and boot0[0x8000:0x8004] == b"MMM\x01"
+            and 0x8300 < donor_end <= gfh_end <= 0x2D000):
+        return _normalize_erased_tail(after, gfh_end - donor_end)
+    return after
+
+
 def extract_oem_code_from_boot0(boot0: bytes, expected_sha: str | None = None) -> bytes:
     offset = STOCK_REF["oem_code_offset"]
     size = STOCK_REF["oem_code_size"]
     if len(boot0) < offset + size:
         raise ValueError("Boot0 too short to contain OEM preloader code")
-    oem = boot0[offset:offset + size]
+    tail = canonical_boot0_tail(boot0)
+    oem = tail[offset - 0x8000:offset - 0x8000 + size]
     target_sha = expected_sha if expected_sha is not None else DERIVED["oem_code.bin"]
     if _sha(oem) != target_sha:
         raise ValueError("Boot0 OEM preloader code hash mismatch")
