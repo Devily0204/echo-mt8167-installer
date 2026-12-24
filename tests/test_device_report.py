@@ -871,6 +871,82 @@ class DeviceReportTests(unittest.TestCase):
         self.assertEqual(summary["product"], "DOEBRITE")
         self.assertNotIn("G091470502050A0H", summary["unsupported_reason"])
 
+    def test_mode0_unknown_firmware_notice(self):
+        import contextlib
+        import io
+        import firmware_profile as fp
+        import lk_profiles
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+
+        def mtk(name, body, size=0):
+            return (struct.pack("<II32s", 0x58881688, len(body), name).ljust(0x200, b"\xff") + body).ljust(size, b"\xff")
+
+        def boot0(gfh, mark):
+            img = bytearray(b"\x11" * 0x2000 + bytes(0x3E000))
+            img[0x8000:0x8004] = b"MMM\x01"
+            struct.pack_into("<I", img, 0x8020, gfh)
+            img[0x8000 + gfh - 32:0x8000 + gfh] = mark * 32
+            return bytes(img)
+
+        lk_ok, lk_bad = (mtk(b"lk", bytes(600) + b, lk_profiles.LK_PARTITION_SIZE)
+                         for b in (b"6f7225e-20230407_002912", b"df24712-20210312_072713"))
+        erased = b"\xff" * lk_profiles.LK_PARTITION_SIZE
+        donor, stock, unseen = boot0(0x24890, b"d"), boot0(0x24A84, b"s"), boot0(0x24A84, b"u")
+        end = 0x8000 + 0x24890
+        patched = donor[:end] + stock[end:]
+        tee71, tee48, tee_bad = (mtk(b"atf", a * 64) + mtk(b"tee", a * 64) for a in (b"a", b"b", b"c"))
+        size = fp.STOCK_REF["tee2_size"]
+
+        def profile(name, b0, gfh, tee):
+            return {"name": name, "boot0_gfh_end": 0x8000 + gfh, "boot0_tail_sha256": sha(b0[0x8000:]),
+                    "boot0_after_donor_sha256": sha(b0[end:]), "tee2_atf_offset": 0, "tee2_atf_size": 64,
+                    "tee2_atf_sha256": sha(tee[:0x240]), "tee2_tee_offset": 0x240, "tee2_tee_size": 64,
+                    "tee2_tee_sha256": sha(tee[0x240:])}
+
+        profiles = [profile("ns6571", stock, 0x24A84, tee71), profile("ns6548", donor, 0x24890, tee48)]
+        body = lk_ok[0x200:0x200 + 623]
+        known = lk_profiles.LKProfile("crumpet", "6f7225e-20230407_002912", "s", len(body), sha(body), {})
+        cases = (
+            ("stock", erased, lk_ok, stock, tee71, []),
+            ("patched", erased, lk_ok, patched, tee71, []),
+            ("unknown", lk_bad, lk_ok, unseen, tee_bad, ["lk_a", "brhgptpl_0", "tee2"]),
+            ("combination", lk_ok, lk_ok, donor, tee71, ["brhgptpl_0+tee2"]),
+        )
+        with patch.dict(lk_profiles.BOARD_PROFILES, crumpet=(known,)), \
+                patch.object(fp, "get_stock_profiles", return_value=profiles), \
+                patch.dict(fp.STOCK_REF, boot0_brlyt_sha256=sha(b"\x11" * 0x2000)), \
+                patch.object(dr, "_probe_adb_raw_idme", return_value=None), \
+                patch.object(dr, "probe_recovery_readonly", return_value=({"device": "crumpet", "active_slot": "b"}, None, None)):
+            for name, lk_a, lk_b, b0, tee2, expected in cases:
+                for kind, hint in (("full", "creating a sanitized privacy backup"), ("privacy", "already sanitized")):
+                    with self.subTest(case=name, kind=kind), tempfile.TemporaryDirectory() as td:
+                        out = Path(td)
+                        for fn, data in (("mtd2-lk_a.bin", lk_a), ("mtd3-lk_b.bin", lk_b), ("mtd0-brhgptpl_0.bin", b0),
+                                         ("mtd14-tee2.bin", tee2.ljust(size, b"\xff"))):
+                            (out / fn).write_bytes(data)
+                        (out / "manifest.json").write_text(json.dumps({"state": "complete", "backup_type": kind}), encoding="utf-8")
+                        stdout = io.StringIO()
+                        with contextlib.redirect_stdout(stdout):
+                            self.assertEqual(dr.main(["--output", td, "--adb", "adb", "--serial", "x"] + ["--privacy"] * (kind == "privacy")), 0)
+                        report = json.loads((out / "device-report.json").read_text(encoding="utf-8"))
+                        self.assertEqual([f["component"] for f in report["unknown_firmware"]], expected)
+                        for text in (stdout.getvalue(), (out / "device-report.txt").read_text(encoding="utf-8")):
+                            self.assertEqual(hint in text, bool(expected))
+                            self.assertEqual("df24712-20210312_072713" in text, name == "unknown")
+
+    def test_stock_idme_defaults_and_echomuse_captures(self):
+        default, other = b"0123456789abcdef" * 8, b"0123456789abcdee" * 8
+        with patch.dict(dr.STOCK_IDME_DEFAULT_SHA256, bt_mfg=hashlib.sha256(default).hexdigest()):
+            for value, secrets in ((default, set()), (other, {other.decode()})):
+                idme = _make_idme_block([("board_id", b"0180001400020018"), ("bt_mfg", value), ("charger_det", b"00000000")])
+                self.assertEqual(dr.collect_idme_secrets(idme), secrets)
+                self.assertNotIn(value, dr.sanitize_idme_bytes(idme)[0])
+        fdt = _make_synthetic_fdt({"/": {"compatible": b"amzn,crumpet-pvt\0"}, "/chosen": {
+            "echomuse,lk-device-data": b"PRIVATE_DEVINFO", "echomuse,preloader-atags": b"PRIVATE_ATAGS"}})
+        clean, ok = dr.sanitize_fdt_bytes(fdt)
+        self.assertTrue(ok)
+        self.assertNotIn(b"PRIVATE_", clean)
+
 
 if __name__ == "__main__":
     unittest.main()
