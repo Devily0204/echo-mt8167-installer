@@ -184,14 +184,15 @@ class TestInstallCrumpetWizard(unittest.TestCase):
                 if privacy:
                     argv.append("--privacy-backup")
                 parser = wizard.build_parser()
-                with patch.object(wizard, "find_python", return_value=sys.executable), \
+                with patch.object(wizard, "find_python", return_value="/orig/python"), \
                         patch.object(wizard, "find_adb", return_value="/usr/bin/adb"), \
                         patch.object(wizard, "run_checked", side_effect=fake_run_checked), \
-                        patch.object(wizard, "check_fastboot_interface", return_value=True), \
-                        patch.object(wizard, "ensure_python_packages", side_effect=lambda py, *a, **kw: py), \
+                        patch.object(wizard, "check_fastboot_interface", return_value=True) as probe_mock, \
+                        patch.object(wizard, "ensure_python_packages", return_value=sys.executable), \
                         patch.object(wizard, "capture_fastboot_diagnostics", return_value=fb_payload), \
                         patch("builtins.input", return_value=""):
                     wizard.run_wizard(parser.parse_args(argv), bundle=fake_bundle)
+                probe_mock.assert_called_once_with(sys.executable)
 
                 self.assertTrue((out_dir / "device-report.txt").is_file())
                 self.assertTrue((out_dir / "device-report.json").is_file())
@@ -399,6 +400,64 @@ class TestInstallCrumpetWizard(unittest.TestCase):
         mode3_py = py_wiz.split("elif args.root_adb:", 2)[-1].split("\n        else:", 1)[0]
         self.assertNotIn("adb_keys", mode2_overlay_py)
         self.assertIn("adb_keys", mode3_py)
+
+    def test_ensure_keystone_runtime_setuptools_and_macos_homebrew_link(self):
+        proc = lambda rc=0, out="", err="": wizard.subprocess.CompletedProcess([], rc, out, err)
+
+        # Python 3.12+ missing distutils -> installs setuptools and succeeds.
+        with patch.object(wizard.sys, "platform", "linux"), \
+                patch.object(wizard.subprocess, "run", side_effect=[proc(1, err="No module named 'distutils'"), proc(0)]), \
+                patch.object(wizard, "run_checked", return_value="") as checked:
+            wizard._ensure_keystone_runtime("/fake/venv/bin/python")
+        self.assertTrue(any("setuptools" in c.args[0] for c in checked.call_args_list))
+
+        # Unrelated import error on macOS surfaces stderr without invoking Homebrew.
+        with patch.object(wizard.sys, "platform", "darwin"), \
+                patch.object(wizard.subprocess, "run", return_value=proc(1, err="SyntaxError: bad file")), \
+                patch.object(wizard.shutil, "which") as which_mock:
+            with self.assertRaisesRegex(RuntimeError, "SyntaxError: bad file"):
+                wizard._ensure_keystone_runtime("/fake/venv/bin/python")
+        which_mock.assert_not_called()
+
+        # macOS: symlinks Homebrew libkeystone.dylib inside venv (and refuses to touch outside-venv paths).
+        with tempfile.TemporaryDirectory() as td:
+            brew_prefix = Path(td) / "opt" / "keystone"
+            (brew_prefix / "lib").mkdir(parents=True)
+            dylib = brew_prefix / "lib" / "libkeystone.dylib"
+            dylib.write_bytes(b"arm64-dylib")
+            venv_py = Path(td) / "venv" / "bin" / "python"
+            pkg_dir = Path(td) / "venv" / "lib" / "site-packages" / "keystone"
+            pkg_dir.mkdir(parents=True)
+            target = pkg_dir / "libkeystone.dylib"
+            target.write_bytes(b"x86_64-dylib")
+            outside = Path(td) / "outside" / "keystone"
+            outside.mkdir(parents=True)
+            outside_target = outside / "libkeystone.dylib"
+            outside_target.write_bytes(b"keep-me")
+            linked = []
+
+            def fake_symlink(self, dst):
+                linked.append((self, dst))
+
+            def fake_run(cmd, **kw):
+                if cmd[:2] == ["brew", "--prefix"]:
+                    return proc(0, out=f"{brew_prefix}\n")
+                return proc(0 if linked else 1, err="ERROR: fail to load the dynamic library.")
+
+            with patch.object(wizard.sys, "platform", "darwin"), \
+                    patch.object(wizard.shutil, "which", return_value="/opt/homebrew/bin/brew"), \
+                    patch.object(wizard.subprocess, "run", side_effect=fake_run), \
+                    patch.object(Path, "symlink_to", fake_symlink):
+                # Outside-venv package dir must never be unlinked.
+                with patch.object(wizard, "run_checked", return_value=str(outside)):
+                    with self.assertRaisesRegex(RuntimeError, "dynamic library"):
+                        wizard._ensure_keystone_runtime(str(venv_py))
+                self.assertTrue(outside_target.exists())
+                # Inside-venv package dir unlinks old dylib and symlinks Homebrew dylib.
+                with patch.object(wizard, "run_checked", return_value=str(pkg_dir)):
+                    wizard._ensure_keystone_runtime(str(venv_py))
+            self.assertEqual(linked, [(target.resolve(), dylib)])
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

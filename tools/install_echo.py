@@ -109,6 +109,53 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
+def _ensure_keystone_runtime(venv_python: str) -> None:
+    """Fix keystone-engine on Python 3.12+ (distutils via setuptools) and macOS (Homebrew libkeystone.dylib)."""
+    def probe() -> subprocess.CompletedProcess:
+        return subprocess.run([venv_python, "-c", "import keystone"], capture_output=True, text=True)
+
+    res = probe()
+    if res.returncode == 0:
+        return
+    err = (res.stderr or res.stdout or "").strip()
+    if "No module named 'distutils" in err:
+        run_checked([venv_python, "-m", "pip", "install", "--quiet", "setuptools"],
+                    "Could not install setuptools (needed by keystone-engine on Python 3.12+)")
+        res = probe()
+        if res.returncode == 0:
+            return
+        err = (res.stderr or res.stdout or "").strip()
+    if sys.platform == "darwin" and any(k in err.lower() for k in ("dynamic library", "libkeystone", "incompatible architecture")):
+        if not shutil.which("brew"):
+            raise RuntimeError(
+                f"keystone needs libkeystone ({err}). Install Homebrew, run 'brew install keystone', and retry."
+            )
+
+        def brew_dylib() -> Optional[Path]:
+            r = subprocess.run(["brew", "--prefix", "keystone"], capture_output=True, text=True)
+            p = r.stdout.strip()
+            return (Path(p) / "lib" / "libkeystone.dylib") if r.returncode == 0 and p else None
+
+        dylib = brew_dylib()
+        if not (dylib and dylib.is_file()):
+            run_checked(["brew", "install", "keystone"], "Could not install keystone via Homebrew")
+            dylib = brew_dylib()
+        pkg_dir = Path(run_checked(
+            [venv_python, "-c", "import importlib.util; print(importlib.util.find_spec('keystone').submodule_search_locations[0])"],
+            "Could not locate keystone package directory",
+        )).resolve()
+        venv_root = Path(venv_python).parent.parent.resolve()
+        if dylib and dylib.is_file() and pkg_dir.is_dir() and pkg_dir.is_relative_to(venv_root):
+            target = pkg_dir / "libkeystone.dylib"
+            target.unlink(missing_ok=True)
+            target.symlink_to(dylib)
+        res = probe()
+        if res.returncode == 0:
+            return
+        err = (res.stderr or res.stdout or "").strip()
+    raise RuntimeError(f"keystone is installed but not importable{f': {err}' if err else '.'}")
+
+
 def ensure_python_packages(python_path: str, packages: List[Tuple[str, str]], bundle: Path = BUNDLE) -> str:
     """Ensure Python modules are importable; create a local .venv on PEP 668 systems if needed."""
     def has_all(py: str) -> bool:
@@ -138,6 +185,8 @@ def ensure_python_packages(python_path: str, packages: List[Tuple[str, str]], bu
         print(f"Installing Python dependencies into {venv_dir}: {', '.join(pip_pkgs)}", flush=True)
         run_checked([str(venv_py), "-m", "pip", "install", "--quiet", *pip_pkgs],
                     f"Could not install Python dependencies ({', '.join(pip_pkgs)})")
+    if any(mod == "keystone" for mod, _ in packages):
+        _ensure_keystone_runtime(str(venv_py))
     if not has_all(str(venv_py)):
         raise RuntimeError(f"Dependencies still missing after install into {venv_dir}")
     return str(venv_py)
@@ -804,9 +853,9 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                     raise RuntimeError("Cancelled.")
                 if choice in ("r", "t"):
                     break
+                python_path = ensure_python_packages(python_path, [("usb.core", "pyusb")], bundle)
                 if check_fastboot_interface(python_path):
                     step = "Start RAM recovery"
-                    python_path = ensure_python_packages(python_path, [("usb.core", "pyusb")], bundle)
                     if args.backup_only:
                         step = "Fastboot diagnostics"
                         fastboot_diag = capture_fastboot_diagnostics(python_path, args, bundle)
