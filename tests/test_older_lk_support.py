@@ -33,16 +33,18 @@ import lk_stage_minimal as minimal_stage
 import run_echo_fastboot as runner
 import slot_loader
 
+CRUMPET_LK0 = "df24712-20210312_072713"
 CRUMPET_LK1 = "8f885ae-20210414_064357"
 CRUMPET_LK2 = "24eb7bc-20220827_065252"
 CRUMPET_LK3 = "0db8914-20221005_064411"
 CRUMPET_STOCK = "6f7225e-20230407_002912"
 DOEBRITE_STOCK = "6f7225e-20230406_233331"
-CRUMPET_ALL = (CRUMPET_STOCK, CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK1)
-CRUMPET_OLDER = (CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK1)
+CRUMPET_ALL = (CRUMPET_STOCK, CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK1, CRUMPET_LK0)
+CRUMPET_OLDER = (CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK1, CRUMPET_LK0)
 TEST_SERIAL = "G091470502050TEST"
 
 EXPECTED_LKS = {
+    CRUMPET_LK0: (233832, "be7ace2f9cda6686a91014c10a29339efa814dd81c434ec88e6519269c268bcd"),
     CRUMPET_LK1: (232680, "01d3eb98502b483953bda99cef04ff0a81dd7c47442f60d3e66aa3a6c29d664a"),
     CRUMPET_LK2: (233508, "a1c958ad856a44afa61c604862c6c1bd0032eac73c98cef3501c79e2c0b27dd3"),
     CRUMPET_LK3: (233532, "9c92a5e25f0199cfb793bf89949986eeccb83cf1ba918c4ef660ae34bf7a318a"),
@@ -54,6 +56,7 @@ STAGE_SHA256 = {
     CRUMPET_LK3: "8f4fdc3833f40fa327b815506ae0d9c440df917bec1dda9ab8a0afe3ddd04b4c",
     CRUMPET_LK2: "fa32935a5cd290e58e7d8593f6cfcc55cdf8332aff659722852798651abe2595",
     CRUMPET_LK1: "b677aba94a13fac6134d85a5365610afe27834533358ff392fc1cc46a5af6fb2",
+    CRUMPET_LK0: "b22751c4f49b265f879e8b8f43592146e07c16d59a9e89c1763e93a30506bbe2",
 }
 MINIMAL_STAGE_SHA256 = "23182fa115d50c42236199c3964662d6a283b50e118c3dab999cd3d5674b87b7"
 FULL_BLOCK11_SHA = hashlib.sha256(b"\xff" * 0x40000).hexdigest()
@@ -203,12 +206,21 @@ class LKProfileTests(unittest.TestCase):
                 for name, value in profile.symbols.items():
                     self.assertGreaterEqual(value, 0x41E00000, name)
                     self.assertLess(value, 0x41E60000, name)
+                bss_shift = 0x1000 if profile.build == CRUMPET_LK0 else 0
                 for name, value in shared.items():
-                    self.assertEqual(profile.symbol(name), value, name)
+                    self.assertEqual(profile.symbol(name), value + bss_shift, name)
                 self.assertEqual(profile.symbol("bulk_out_ep") - profile.symbol("command_buffer"), 0x17C8)
 
     def test_older_lk_symbol_overrides_are_pinned(self):
         pinned = {
+            CRUMPET_LK0: {
+                "command_buffer": 0x41E45700, "bulk_out_ep": 0x41E46EC8,
+                "endpoint_clear": 0x41E46EA4, "boot_mode_flag": 0x41E402B4,
+                "hook_runtime": 0x41E46200, "loader_entry_thumb": 0x41E1D8D5,
+                "memcpy_even": 0x41E20BA8, "get_devinfo_thumb": 0x41E23975,
+                "data_base": 0x41E38DC0, "str_bootargs": 0x41E3448B,
+                "mmu_entry_arm": 0x41E1A4F4,
+            },
             CRUMPET_LK1: {
                 "loader_entry_thumb": 0x41E1D4D5, "memcpy_even": 0x41E207A8,
                 "get_devinfo_thumb": 0x41E23575, "data_base": 0x41E38944,
@@ -349,9 +361,10 @@ class FastbootProfileTests(unittest.TestCase):
                     tuple(struct.unpack_from("<I", packets[0], off)[0] for off in (0x114, 0x144, 0x148)),
                     (lk.FAKE_COUNT, lk.FAKE_COUNT, profile.symbol("loader_entry_thumb")),
                 )
+                cmd_buf = profile.symbol("command_buffer")
                 self.assertEqual(
                     tuple(struct.unpack_from("<I", packets[-1], off)[0] for off in (0x1C8, 0x1D0, 0x1DC)),
-                    (0x41E44800, 0x41E44840, 0),
+                    (cmd_buf + 0x100, cmd_buf + 0x140, 0),
                 )
                 self.assertEqual([len(p) for p in lk.exploit_transfers(profile=profile)], [512] * 8 + [2048])
 

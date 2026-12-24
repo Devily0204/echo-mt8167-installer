@@ -175,7 +175,7 @@ def build_capture_bundle(baseline=None, manifest=None, lk_build=None):
     sections["kernel_hook"] = sections["kernel_hook"].replace(
         "kernel_entry_hook:", "kernel_entry_hook:\n    push {r3,lr}\n    movw r3,#0x1c01\n    movt r3,#0x4597\n    blx r3\n    pop {r3,lr}")
     stage = bytearray(lk.assemble_loader_stage(profile=profile))
-    hook = lk._assemble(sections["kernel_hook"], 0x41E45200)
+    hook = lk._assemble(sections["kernel_hook"], profile.symbol("hook_runtime"))
     if len(hook) > 0x1E0:
         raise ValueError("device-data hook overlaps LK workspace")
     stage[0x720:0x900] = hook.ljust(0x1E0, b"\0")
@@ -184,7 +184,9 @@ def build_capture_bundle(baseline=None, manifest=None, lk_build=None):
         raise ValueError("device-data helper exceeds stage")
     stage[0xC00:0xC00 + len(code)] = code
     args_code = capture_preloader_args(args_destination, profile=profile)
-    if len(args_code) > 0x300 or stage[2:6] != bytes.fromhex("45f6a464"):
+    expected_movw = lk._assemble(
+        f"movw r4, #{profile.symbol('endpoint_clear') & 0xffff:#06x}\n", lk.STAGE_ADDR + 2)
+    if len(args_code) > 0x300 or stage[2:6] != expected_movw:
         raise ValueError("preloader argument hook exceeds qualified stage layout")
     stage[0xD00:0xD00 + len(args_code)] = args_code
     stage[2:6] = lk._assemble(f"b.w {lk.STAGE_ADDR + 0xD00:#x}", lk.STAGE_ADDR + 2)

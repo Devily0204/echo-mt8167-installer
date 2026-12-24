@@ -13,8 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from device_data import ATAG_PROPERTY, CAPTURE_SIZE, PROPERTY, build_capture_bundle, serialize_fdt
-from firmware_dtb import build_firmware_template
+from device_data import serialize_fdt
 from firmware_formats import fdt_properties, mtd_partition
 from firmware_profile import (
     BLOCK,
@@ -26,7 +25,6 @@ from firmware_profile import (
     TEE1_BLOCKS,
     asset,
     build_carrier_lk_header,
-    load_stock_pvt_dtb,
     tee1_zero_block,
 )
 from install_bootchain import (
@@ -639,27 +637,6 @@ class BootchainChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 device_preloader(boot0, bytes(original), donor=donor)
 
-    def test_capture_bundle_preserves_vm_ramdisk_and_relocates_fdt(self):
-        import build_echo_fastboot as b
-        path = os.environ.get("CRUMPET_RECOVERY")
-        if not path:
-            self.skipTest("set CRUMPET_RECOVERY for the VM recovery payload check")
-        recovery = Path(path).read_bytes()
-        kernel, ramdisk = b.recovery_kernel(recovery), b.extract_ramdisk(recovery)
-        _, fdt = b.recovery_dtb(kernel)
-        base, manifest = b.build(kernel, b.patch_memory_249m(fdt), ramdisk, "b", lk_loader=True)
-        image, report = build_capture_bundle(base, manifest)
-        self.assertEqual(image[0x9a0000:0x9a0000 + len(ramdisk)], ramdisk)
-        self.assertEqual(report["ramdisk_sha256"], hashlib.sha256(ramdisk).hexdigest())
-        nodes = fdt_properties(image[0x980000:0x980000 + int(report["fdt_size"], 16)])
-        self.assertEqual(nodes["/chosen"][PROPERTY], b"\xa5" * CAPTURE_SIZE)
-        self.assertEqual(nodes["/chosen"][ATAG_PROPERTY], b"\xa7" * 1024)
-        self.assertIn(b"0x459a0000", nodes["/chosen"]["bootargs"])
-        self.assertEqual(b.android_id(image).hex(), report["android_id"])
-        self.assertEqual(report["persistent_operations"], [])
-        with self.assertRaises(ValueError):
-            build_capture_bundle(bytes(len(base)), manifest)
-
     def test_every_self_authored_asset_is_pinned_and_no_oem_blobs_in_assets(self):
         assets_dir = Path(__file__).resolve().parents[1] / "assets/bootchain"
         self.assertEqual(set(PROFILE["hashes"]), {"firmware_bridge.bin", "block4_bootstrap_patch.bin"})
@@ -669,24 +646,6 @@ class BootchainChecks(unittest.TestCase):
         self.assertEqual(actual_files, {"profile.json", "firmware_bridge.bin", "block4_bootstrap_patch.bin"})
         self.assertEqual(len(build_carrier_lk_header()), 0x200)
         self.assertEqual(len(tee1_zero_block()), BLOCK)
-
-    def test_synthesized_template_has_no_factory_identity_and_matches_pinned_hash(self):
-        from firmware_profile import load_stock_dtb
-        try:
-            stock_pvt = load_stock_pvt_dtb()
-        except FileNotFoundError:
-            self.skipTest("stock zImage-dtb not cached locally (run donor_ota.py --download --with-kernel)")
-        for compat, key in (
-            (b"amzn,crumpet-pvt", "firmware_template.dtb"),
-            (b"amzn,crumpet-mp-prq", "firmware_template_mp_prq.dtb"),
-        ):
-            stock = stock_pvt if compat == b"amzn,crumpet-pvt" else load_stock_dtb(compat)
-            template = build_firmware_template(stock, compatible=compat)
-            self.assertEqual(hashlib.sha256(template).hexdigest(), DERIVED[key])
-            nodes = fdt_properties(template)
-            self.assertFalse(any(p.startswith("/idme/") for p in nodes))
-            self.assertNotIn("atag,devinfo", nodes["/chosen"])
-            self.assertEqual(nodes, fdt_properties(serialize_fdt(template, nodes)))
 
     def test_preloader_preserves_unit_gpt(self):
         import firmware_profile

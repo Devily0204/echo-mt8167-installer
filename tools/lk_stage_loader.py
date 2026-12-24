@@ -13,12 +13,12 @@ SECTIONS = {
     "entry_worker": (0x000, 0x400, None),
     "prolog_hook": (0x500, 0x60, None),
     "init_wrapper": (0x560, 0x60, None),
-    "dtb_copy": (0x5C0, 0x2A, 0x41E450A0),
-    "boot_linux_hook": (0x5EA, 0x1E, 0x41E450CA),
-    "secondary_hook": (0x608, 0x20, 0x41E450E8),
+    "dtb_copy": (0x5C0, 0x2A, "dtb_hook_runtime"),
+    "boot_linux_hook": (0x5EA, 0x1E, "boot_linux_hook_runtime"),
+    "secondary_hook": (0x608, 0x20, "secondary_hook_runtime"),
     "kernel_jump": (0x640, 0x60, None),
     "uart_putc": (0x6A0, 0x20, None),
-    "kernel_hook": (0x720, 0x1E0, 0x41E45200),
+    "kernel_hook": (0x720, 0x1E0, "hook_runtime"),
     "endpoint_return": (0x700, 0x10, None),
 }
 STUBS = {
@@ -30,7 +30,7 @@ ENDPOINT_DESCRIPTOR_OFF = 0x470
 DPC_NODE_OFF = 0xB00
 
 _SECTION = re.compile(r"/\* @section: ([a-z_]+) \*/")
-_MOV_MARKER = re.compile(r"(?m)^[ \t]*LKMOV[ \t]+([a-z0-9]+),[ \t]*([a-z0-9_]+)[ \t]*$")
+_MOV_MARKER = re.compile(r"(?m)^[ \t]*LKMOV[ \t]+([a-z0-9]+),[ \t]*([a-z0-9_]+)(?:\+((?:0x)?[0-9a-fA-F]+))?[ \t]*$")
 _BL_MARKER = re.compile(r"(?m)^[ \t]*LKBL(?:_(LO|HI))?[ \t]+([a-z0-9]+),[ \t]*([a-z0-9_]+),[ \t]*([a-z0-9_]+)[ \t]*$")
 
 
@@ -54,7 +54,10 @@ def thumb_bl(origin, target):
 
 def resolve_source(source, profile=None):
     profile = profile or lk_profiles.default_profile("crumpet")
-    source = _MOV_MARKER.sub(lambda m: _mov(m.group(1), profile.symbol(m.group(2))), source)
+    source = _MOV_MARKER.sub(
+        lambda m: _mov(m.group(1), profile.symbol(m.group(2)) + (int(m.group(3), 0) if m.group(3) else 0)),
+        source,
+    )
 
     def _bl(m):
         part, reg, site, target = m.groups()
@@ -114,7 +117,8 @@ def assemble_loader_stage(profile=None, lk_build=None):
     sections = _split_sections(source)
     image = bytearray(STAGE_SIZE)
     for name, (offset, limit, runtime) in SECTIONS.items():
-        base = runtime if runtime is not None else STAGE_ADDR + offset
+        base = (profile.symbol(runtime) if isinstance(runtime, str)
+                else runtime if runtime is not None else STAGE_ADDR + offset)
         code = _assemble(sections[name], base)
         if len(code) > limit:
             raise ValueError(f"Stage section {name} is {len(code):#x}, limit {limit:#x}")

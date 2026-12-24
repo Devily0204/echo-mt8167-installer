@@ -88,16 +88,13 @@ stage_worker:
     mcr p15, 0, r4, c7, c10, 1
     dsb sy
 
-    movw r0, #0x5200
-    movt r0, #0x41e4
+    LKMOV r0, hook_runtime
     movw r1, #0x1720
     movt r1, #0x4597
     movw r2, #0x01e0
     bl lk_memcpy
-    movw r4, #0x5200
-    movt r4, #0x41e4
-    movw r5, #0x5400
-    movt r5, #0x41e4
+    LKMOV r4, hook_runtime
+    LKMOV r5, hook_runtime+0x200
 clean_hook:
     mcr p15, 0, r4, c7, c10, 1
     adds r4, #0x20
@@ -146,28 +143,24 @@ clean_hook:
     mcr p15, 0, r4, c7, c10, 1
     dsb sy
 
-    movw r0, #0x5060
-    movt r0, #0x41e4
+    LKMOV r0, prolog_stub_runtime
     movw r1, #0x16c0
     movt r1, #0x4597
     movs r2, #0x10
     bl lk_memcpy
-    movw r4, #0x5060
-    movt r4, #0x41e4
+    LKMOV r4, prolog_stub_runtime
     mcr p15, 0, r4, c7, c10, 1
     LKMOV r4, patch_loader_entry
     LKBL r5, patch_loader_entry, prolog_stub_runtime
     str r5, [r4]
     mcr p15, 0, r4, c7, c10, 1
 
-    movw r0, #0x5080
-    movt r0, #0x41e4
+    LKMOV r0, init_stub_runtime
     movw r1, #0x16e0
     movt r1, #0x4597
     movs r2, #0x10
     bl lk_memcpy
-    movw r4, #0x5080
-    movt r4, #0x41e4
+    LKMOV r4, init_stub_runtime
     mcr p15, 0, r4, c7, c10, 1
     LKMOV r4, patch_initializer_call
     LKBL_LO r5, patch_initializer_call, init_stub_runtime
@@ -176,16 +169,13 @@ clean_hook:
     strh r5, [r4, #2]
     mcr p15, 0, r4, c7, c10, 1
 
-    movw r0, #0x50a0
-    movt r0, #0x41e4
+    LKMOV r0, dtb_hook_runtime
     movw r1, #0x15c0
     movt r1, #0x4597
     movw r2, #0x0068
     bl lk_memcpy
-    movw r4, #0x50a0
-    movt r4, #0x41e4
-    movw r5, #0x5120
-    movt r5, #0x41e4
+    LKMOV r4, dtb_hook_runtime
+    LKMOV r5, dtb_hook_runtime+0x80
 clean_dtb:
     mcr p15, 0, r4, c7, c10, 1
     adds r4, #0x20

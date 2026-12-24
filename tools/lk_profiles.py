@@ -7,10 +7,9 @@ LK_PARTITION_SIZE = 0x180000
 LK_PARTITION_OFFSETS = {"lk_a": 0x100000, "lk_b": 0x280000}
 LK_MTK_MAGIC = 0x58881688
 
-# Runtime globals in .bss. The linker layout is identical across every supported
-# 2021-2023 Crumpet/Doebrite LK: all builds share the same initialized .data
-# pointer table values for these globals, and their add-pc references resolve
-# to the same absolute addresses (verified in disassembly).
+# Runtime globals in .bss. The 2021-04 through 2023-04 Crumpet/Doebrite builds
+# share the same .bss layout; older builds (e.g. df24712-20210312_072713) may
+# override shifted .bss addresses in their profile table.
 _SHARED = {
     "command_buffer": 0x41E44700,
     "bulk_out_ep": 0x41E45EC8,
@@ -121,6 +120,59 @@ _LK1_OVERRIDES = {
     "fastboot_cmd_handler": 0x41E1E0A4,
 }
 
+# df24712-20210312_072713: older factory LK (includes hibboot/resume code),
+# shifting code/rodata and moving the entire .bss section by +0x1000.
+_LK0_OVERRIDES = {
+    "command_buffer": 0x41E45700,
+    "bulk_out_ep": 0x41E46EC8,
+    "dpc_list": 0x41E46B28,
+    "endpoint_clear": 0x41E46EA4,
+    "boot_mode_flag": 0x41E402B4,
+    "hook_runtime": 0x41E46200,
+    "prolog_stub_runtime": 0x41E46060,
+    "init_stub_runtime": 0x41E46080,
+    "dtb_hook_runtime": 0x41E460A0,
+    "boot_linux_hook_runtime": 0x41E460CA,
+    "secondary_hook_runtime": 0x41E460E8,
+    "kernel_workspace": 0x41E46330,
+    "aux_global": 0x41E5604C,
+    "loader_entry_thumb": 0x41E1D8D5,
+    "patch_loader_entry": 0x41E1D8D4,
+    "loader_resume_thumb": 0x41E1D9E5,
+    "patch_return_true": 0x41E01C68,
+    "patch_kernel_call": 0x41E1D598,
+    "patch_delay_loop": 0x41E10E40,
+    "patch_initializer_call": 0x41E1D9EA,
+    "patch_dtb_call": 0x41E1C62A,
+    "patch_secondary_call": 0x41E1C5D0,
+    "patch_boot_linux_call": 0x41E1D846,
+    "patch_slot_guard": 0x41E1C81C,
+    "patch_init_branch": 0x41E1DB84,
+    "initializer_thumb": 0x41E11A51,
+    "after_initializer_thumb": 0x41E1DAC7,
+    "core_boot_thumb": 0x41E1C499,
+    "secondary_boot_thumb": 0x41E1C485,
+    "dpc_queue_thumb": 0x41E1B38D,
+    "cleanup_1_thumb": 0x41E14555,
+    "cleanup_2_thumb": 0x41E1BE4D,
+    "cleanup_3_thumb": 0x41E12F79,
+    "cleanup_4_thumb": 0x41E1C0DD,
+    "memcpy_even": 0x41E20BA8,
+    "get_devinfo_thumb": 0x41E23975,
+    "fdt_path_offset_thumb": 0x41E21567,
+    "fdt_setprop_thumb": 0x41E218F9,
+    "mmu_entry_arm": 0x41E1A4F4,
+    "mmu_tail_thumb": 0x41E1B027,
+    "data_base": 0x41E38DC0,
+    "str_boot_a": 0x41E32D79,
+    "str_slot_a": 0x41E32D6D,
+    "str_memory": 0x41E30427,
+    "str_reg": 0x41E30342,
+    "str_chosen": 0x41E33EE0,
+    "str_bootargs": 0x41E3448B,
+    "fastboot_cmd_handler": 0x41E1E4A4,
+}
+
 
 class LKProfile:
     __slots__ = ("board", "build", "description", "body_size", "body_sha256", "symbols")
@@ -152,6 +204,7 @@ CRUMPET_BUILDS = (
     "0db8914-20221005_064411",
     "24eb7bc-20220827_065252",
     "8f885ae-20210414_064357",
+    "df24712-20210312_072713",
 )
 DOEBRITE_BUILDS = ("6f7225e-20230406_233331",)
 
@@ -170,6 +223,10 @@ PROFILES = {
         "crumpet", "8f885ae-20210414_064357", "Crumpet 2021-04-14 (NS6548/3252)",
         232680, "01d3eb98502b483953bda99cef04ff0a81dd7c47442f60d3e66aa3a6c29d664a",
         _LK1_OVERRIDES),
+    "df24712-20210312_072713": _profile(
+        "crumpet", "df24712-20210312_072713", "Crumpet 2021-03-12 (factory)",
+        233832, "be7ace2f9cda6686a91014c10a29339efa814dd81c434ec88e6519269c268bcd",
+        _LK0_OVERRIDES),
     "6f7225e-20230406_233331": _profile(
         "doebrite", "6f7225e-20230406_233331", "Doebrite 2023-04-06",
         233532, "0a78a3b4cdf525bdd7cf9b3cd0bb73a9a594d32ce89e8938702969c43e04142c"),
