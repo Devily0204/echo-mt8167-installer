@@ -6,8 +6,7 @@
 stage_entry:
     push {r4, r5, r6, r7, lr}
 
-    movw r4, #0x5ea4
-    movt r4, #0x41e4
+    LKMOV r4, endpoint_clear
     movs r0, #0
     movs r1, #0x12
 clear_endpoint:
@@ -15,8 +14,7 @@ clear_endpoint:
     subs r1, #1
     bne clear_endpoint
 
-    movw r4, #0x5ea4
-    movt r4, #0x41e4
+    LKMOV r4, endpoint_clear
     movw r0, #0x1700
     movt r0, #0x4597
     str r0, [r4, #4]
@@ -41,8 +39,7 @@ clean_stage:
     blo clean_stage
     dsb sy
 
-    movw r0, #0x5b28
-    movt r0, #0x41e4
+    LKMOV r0, dpc_list
     movw r1, #0x1b00
     movt r1, #0x4597
     str r1, [r0]
@@ -56,8 +53,7 @@ clean_stage:
     adds r0, #1
     movs r1, #0
     movs r2, #1
-    movw r3, #0xb135
-    movt r3, #0x41e1
+    LKMOV r3, dpc_queue_thumb
     blx r3
 
     pop {r4, r5, r6, r7, pc}
@@ -85,24 +81,20 @@ stage_worker:
     ldr r2, [r4, #-4]
     bl lk_memcpy
 
-    movw r4, #0x1c68
-    movt r4, #0x41e0
+    LKMOV r4, patch_return_true
     movw r5, #0x2001
     movt r5, #0x4770
     str r5, [r4]
     mcr p15, 0, r4, c7, c10, 1
     dsb sy
 
-    movw r0, #0x5200
-    movt r0, #0x41e4
+    LKMOV r0, hook_runtime
     movw r1, #0x1720
     movt r1, #0x4597
     movw r2, #0x01e0
     bl lk_memcpy
-    movw r4, #0x5200
-    movt r4, #0x41e4
-    movw r5, #0x5400
-    movt r5, #0x41e4
+    LKMOV r4, hook_runtime
+    LKMOV r5, hook_runtime+0x200
 clean_hook:
     mcr p15, 0, r4, c7, c10, 1
     adds r4, #0x20
@@ -110,16 +102,13 @@ clean_hook:
     blo clean_hook
     dsb sy
 
-    movw r4, #0xd278
-    movt r4, #0x41e1
-    movw r5, #0xf027
-    movt r5, #0xffc2
+    LKMOV r4, patch_kernel_call
+    LKBL r5, patch_kernel_call, hook_runtime
     str r5, [r4]
     mcr p15, 0, r4, c7, c10, 1
     dsb sy
 
-    movw r0, #0x5b28
-    movt r0, #0x41e4
+    LKMOV r0, dpc_list
     movw r1, #0xf5f4
     movt r1, #0x44ff
     str r1, [r0]
@@ -129,29 +118,22 @@ clean_hook:
     movw r2, #0x0a0c
     movt r2, #0x00a0
     str r2, [r1, #8]
-    movw r4, #0xf2b4
-    movt r4, #0x41e3
+    LKMOV r4, boot_mode_flag
     movs r0, #4
     str r0, [r4]
 
-    movw r3, #0x42f9
-    movt r3, #0x41e1
+    LKMOV r3, cleanup_1_thumb
     blx r3
-    movw r0, #0x504c
-    movt r0, #0x41e5
-    movw r3, #0xbbf5
-    movt r3, #0x41e1
+    LKMOV r0, aux_global
+    LKMOV r3, cleanup_2_thumb
     blx r3
-    movw r3, #0x2d1d
-    movt r3, #0x41e1
+    LKMOV r3, cleanup_3_thumb
     blx r3
     movs r0, #3
-    movw r3, #0xbe85
-    movt r3, #0x41e1
+    LKMOV r3, cleanup_4_thumb
     blx r3
 
-    movw r4, #0x0e38
-    movt r4, #0x41e1
+    LKMOV r4, patch_delay_loop
     movw r5, #0x22ff
     movt r5, #0x0212
     str r5, [r4]
@@ -161,49 +143,39 @@ clean_hook:
     mcr p15, 0, r4, c7, c10, 1
     dsb sy
 
-    movw r0, #0x5060
-    movt r0, #0x41e4
+    LKMOV r0, prolog_stub_runtime
     movw r1, #0x16c0
     movt r1, #0x4597
     movs r2, #0x10
     bl lk_memcpy
-    movw r4, #0x5060
-    movt r4, #0x41e4
+    LKMOV r4, prolog_stub_runtime
     mcr p15, 0, r4, c7, c10, 1
-    movw r4, #0xd584
-    movt r4, #0x41e1
-    movw r5, #0xf027
-    movt r5, #0xfd6c
+    LKMOV r4, patch_loader_entry
+    LKBL r5, patch_loader_entry, prolog_stub_runtime
     str r5, [r4]
     mcr p15, 0, r4, c7, c10, 1
 
-    movw r0, #0x5080
-    movt r0, #0x41e4
+    LKMOV r0, init_stub_runtime
     movw r1, #0x16e0
     movt r1, #0x4597
     movs r2, #0x10
     bl lk_memcpy
-    movw r4, #0x5080
-    movt r4, #0x41e4
+    LKMOV r4, init_stub_runtime
     mcr p15, 0, r4, c7, c10, 1
-    movw r4, #0xd69a
-    movt r4, #0x41e1
-    movw r5, #0xf027
+    LKMOV r4, patch_initializer_call
+    LKBL_LO r5, patch_initializer_call, init_stub_runtime
     strh r5, [r4]
-    movw r5, #0xfcf1
+    LKBL_HI r5, patch_initializer_call, init_stub_runtime
     strh r5, [r4, #2]
     mcr p15, 0, r4, c7, c10, 1
 
-    movw r0, #0x50a0
-    movt r0, #0x41e4
+    LKMOV r0, dtb_hook_runtime
     movw r1, #0x15c0
     movt r1, #0x4597
     movw r2, #0x0068
     bl lk_memcpy
-    movw r4, #0x50a0
-    movt r4, #0x41e4
-    movw r5, #0x5120
-    movt r5, #0x41e4
+    LKMOV r4, dtb_hook_runtime
+    LKMOV r5, dtb_hook_runtime+0x80
 clean_dtb:
     mcr p15, 0, r4, c7, c10, 1
     adds r4, #0x20
@@ -211,31 +183,26 @@ clean_dtb:
     blo clean_dtb
     dsb sy
     
-    movw r4, #0xc3d2
-    movt r4, #0x41e1
-    movw r5, #0xf028
+    LKMOV r4, patch_dtb_call
+    LKBL_LO r5, patch_dtb_call, dtb_hook_runtime
     strh r5, [r4]
-    movw r5, #0xfe65
+    LKBL_HI r5, patch_dtb_call, dtb_hook_runtime
     strh r5, [r4, #2]
     mcr p15, 0, r4, c7, c10, 1
     
-    movw r4, #0xc378
-    movt r4, #0x41e1
-    movw r5, #0xf028
-    movt r5, #0xfeb6
+    LKMOV r4, patch_secondary_call
+    LKBL r5, patch_secondary_call, secondary_hook_runtime
     str r5, [r4]
     mcr p15, 0, r4, c7, c10, 1
     
-    movw r4, #0xd4f6
-    movt r4, #0x41e1
-    movw r5, #0xf027
+    LKMOV r4, patch_boot_linux_call
+    LKBL_LO r5, patch_boot_linux_call, boot_linux_hook_runtime
     strh r5, [r4]
-    movw r5, #0xfde8
+    LKBL_HI r5, patch_boot_linux_call, boot_linux_hook_runtime
     strh r5, [r4, #2]
     mcr p15, 0, r4, c7, c10, 1
 
-    movw r4, #0xc5c4
-    movt r4, #0x41e1
+    LKMOV r4, patch_slot_guard
     movw r5, #0xe00c
     strh r5, [r4]
     mcr p15, 0, r4, c7, c10, 1
@@ -247,13 +214,11 @@ clean_dtb:
     isb sy
 
     mov ip, lr
-    movw r3, #0xd585
-    movt r3, #0x41e1
+    LKMOV r3, loader_entry_thumb
     bx r3
 
 lk_memcpy:
-    movw r3, #0x0858
-    movt r3, #0x41e2
+    LKMOV r3, memcpy_even
     bx r3
 
 /* @section: prolog_hook */
@@ -262,14 +227,10 @@ loader_prolog_hook:
     push.w {r4, r5, r6, r7, r8, sb, lr}
     sub.w sp, sp, #0x19c
     str.w ip, [sp, #0x1b4]
-    movw r6, #0x8c98
-    movt r6, #0x41e3
-    movw r4, #0x2af1
-    movt r4, #0x41e3
-    movw r7, #0xf2b4
-    movt r7, #0x41e3
-    movw sb, #0x2ae5
-    movt sb, #0x41e3
+    LKMOV r6, data_base
+    LKMOV r4, str_boot_a
+    LKMOV r7, boot_mode_flag
+    LKMOV sb, str_slot_a
     movs r5, #0
     movs r8, #0
     movs sl, #0
@@ -279,8 +240,7 @@ loader_prolog_hook:
     movs r2, #0
     movw r3, #0x1f8
     movs ip, #0
-    movw lr, #0xd695
-    movt lr, #0x41e1
+    LKMOV lr, loader_resume_thumb
     bx lr
 
 /* @section: init_wrapper */
@@ -288,8 +248,7 @@ loader_prolog_hook:
 boot_init_wrapper:
     push {r0, r1, r2, r3, lr}
     pop {r0, r1, r2, r3}
-    movw r0, #0xd834
-    movt r0, #0x41e1
+    LKMOV r0, patch_init_branch
     movw r1, #0xe004
     strh r1, [r0]
     mcr p15, 0, r0, c7, c10, 1
@@ -298,12 +257,10 @@ boot_init_wrapper:
     mcr p15, 0, r2, c7, c5, 0
     dsb sy
     isb sy
-    movw r3, #0x1a79
-    movt r3, #0x41e1
+    LKMOV r3, initializer_thumb
     blx r3
     add sp, #4
-    movw r3, #0xd777
-    movt r3, #0x41e1
+    LKMOV r3, after_initializer_thumb
     bx r3
 
 /* @section: dtb_copy */
@@ -331,8 +288,7 @@ boot_linux_hook:
     movw r3, #0x5000
     movt r3, #0x1100
     str r0, [r3]
-    movw r3, #0xc241
-    movt r3, #0x41e1
+    LKMOV r3, core_boot_thumb
     blx r3
     pop {r0, r1, r2, r3, r4, lr}
     bx lr
@@ -345,8 +301,7 @@ secondary_hook:
     movw r3, #0x5000
     movt r3, #0x1100
     str r0, [r3]
-    movw r3, #0xc22d
-    movt r3, #0x41e1
+    LKMOV r3, secondary_boot_thumb
     blx r3
     pop {r0, r1, r2, r3, r4, lr}
     bx lr
@@ -413,8 +368,7 @@ kernel_entry_hook:
     movt r0, #0x4f00
     mov r1, r4
     mov r2, r6
-    movw r3, #0x0858
-    movt r3, #0x41e2
+    LKMOV r3, memcpy_even
     blx r3
     movw r0, #0x0000
     movt r0, #0x4f00
@@ -422,10 +376,8 @@ kernel_entry_hook:
     movt r5, #0x0200
     rev r5, r5
     str r5, [r0, #4]
-    movw r1, #0x019f
-    movt r1, #0x41e3
-    movw ip, #0x1217
-    movt ip, #0x41e2
+    LKMOV r1, str_memory
+    LKMOV ip, fdt_path_offset_thumb
     blx ip
     cmp r0, #0
     blt hook_fail
@@ -449,20 +401,16 @@ kernel_entry_hook:
     movw r0, #0x0000
     movt r0, #0x4f00
     mov r1, r7
-    movw r2, #0x00ba
-    movt r2, #0x41e3
-    movw ip, #0x15a9
-    movt ip, #0x41e2
+    LKMOV r2, str_reg
+    LKMOV ip, fdt_setprop_thumb
     blx ip
     add sp, #0x14
     cmp r0, #0
     bne hook_fail
     movw r0, #0x0000
     movt r0, #0x4f00
-    movw r1, #0x3c38
-    movt r1, #0x41e3
-    movw ip, #0x1217
-    movt ip, #0x41e2
+    LKMOV r1, str_chosen
+    LKMOV ip, fdt_path_offset_thumb
     blx ip
     cmp r0, #0
     blt hook_fail
@@ -470,14 +418,11 @@ kernel_entry_hook:
     movw r0, #0x0000
     movt r0, #0x4f00
     mov r1, r7
-    movw r2, #0x419f
-    movt r2, #0x41e3
-    movw r3, #0x5330
-    movt r3, #0x41e4
+    LKMOV r2, str_bootargs
+    LKMOV r3, kernel_workspace
     movw r5, #0x009a
     str r5, [sp, #-4]!
-    movw ip, #0x15a9
-    movt ip, #0x41e2
+    LKMOV ip, fdt_setprop_thumb
     blx ip
     add sp, #4
     cmp r0, #0

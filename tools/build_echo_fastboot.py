@@ -10,6 +10,8 @@ from pathlib import Path
 import struct
 import sys
 
+import lk_profiles
+
 REPO = Path(__file__).resolve().parents[1]
 PAGE, KERNEL_OFF, KERNEL_ACTUAL = 0x800, 0xA00, 0x5E5F3F
 KERNEL_SIZE, KERNEL_ADDR = 0x5E613F, 0x40008000
@@ -17,15 +19,25 @@ DUMMY_OFF, DUMMY_ADDR = 0x5E7000, 0x44000000
 SECOND_ADDR, TAG_ADDR, OS_VERSION = 0x40F00000, 0x4E000000, 0x0E0411A3
 FDT_OFF, RAMDISK_OFF = 0x980000, 0x990000
 RAMDISK_ADDR, MAX_DOWNLOAD = 0x45990000, 0x8000000
-LOADER_ENTRY_THUMB = 0x41E1D585
 STAGE_ENTRY_THUMB = 0x45971001
 STAGE_OFF = 0x971000
+_DEFAULT_PROFILE = lk_profiles.default_profile("crumpet")
+LOADER_ENTRY_THUMB = _DEFAULT_PROFILE.symbol("loader_entry_thumb")
 STOCK_LOADER = {
     "entry_thumb": hex(LOADER_ENTRY_THUMB),
     "selected_boot_mode": 4,
-    "boot_image_initializer_thumb": "0x41e11a79",
-    "core_boot_thumb": "0x41e1c241",
+    "boot_image_initializer_thumb": hex(_DEFAULT_PROFILE.symbol("initializer_thumb")),
+    "core_boot_thumb": hex(_DEFAULT_PROFILE.symbol("core_boot_thumb")),
 }
+
+
+def _stock_loader(profile):
+    return {
+        "entry_thumb": hex(profile.symbol("loader_entry_thumb")),
+        "selected_boot_mode": 4,
+        "boot_image_initializer_thumb": hex(profile.symbol("initializer_thumb")),
+        "core_boot_thumb": hex(profile.symbol("core_boot_thumb")),
+    }
 
 
 def require(ok, message):
@@ -163,7 +175,9 @@ def fdt_properties(data):
             offset = (end + 4) & ~3
             if name:
                 path.append(name)
-            nodes["/" + "/".join(path)] = {}
+            node = "/" + "/".join(path)
+            require(node not in nodes, f"Duplicate FDT node: {node}")
+            nodes[node] = {}
         elif token == 2:
             if path:
                 path.pop()
@@ -174,6 +188,7 @@ def fdt_properties(data):
             key = data[strings + nameoff:end].decode("utf-8")
             node = "/" + "/".join(path)
             require(node in nodes and offset + length <= len(data), "Invalid FDT property")
+            require(key not in nodes[node], f"Duplicate FDT property: {node}/{key}")
             nodes[node][key] = data[offset:offset + length]
             offset = (offset + length + 3) & ~3
         elif token == 4:
@@ -270,9 +285,11 @@ def mtk_header(kernel):
     return bytes(header)
 
 
-def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=False, lk_loader=False, board="crumpet", readonly=False):
+def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=False, lk_loader=False, board="crumpet", readonly=False, lk_build=None):
     if board not in ("crumpet", "doebrite"):
         raise ValueError(f"Unsupported board: {board!r}")
+    profile = (lk_profiles.get_profile(lk_build, board) if lk_build is not None
+               else lk_profiles.default_profile(board))
     kernel_actual = len(kernel)
     kernel_size = kernel_actual + 0x200
     dummy_off = (PAGE + kernel_size + PAGE - 1) // PAGE * PAGE
@@ -314,6 +331,7 @@ def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=Fals
             lk_loader=lk_loader,
             initrd_end=RAMDISK_ADDR + len(ramdisk),
             kernel_size=kernel_size,
+            profile=profile,
         )
         entry_thumb = STAGE_ENTRY_THUMB
         out[STAGE_OFF:STAGE_OFF + len(stage_bytes)] = stage_bytes
@@ -321,7 +339,7 @@ def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=Fals
     elif stage == "direct":
         if canary is not None:
             raise ValueError("Reset canaries require --stage minimal")
-        entry_thumb = LOADER_ENTRY_THUMB
+        entry_thumb = profile.symbol("loader_entry_thumb")
         stage_hash = None
     else:
         raise ValueError(f"Unknown stage profile: {stage}")
@@ -330,6 +348,7 @@ def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=Fals
         "variant": f"{board.capitalize()} RAM Recovery Fastboot: mini-Linux payload, generated LK header and minimal initramfs, slot _{slot}",
         "board": board,
         "target_product": board.upper(),
+        "lk_build": profile.build,
         "kernel_off": hex(PAGE), "mtk_header_size": "0x200",
         "mtk_kernel_size": hex(kernel_actual), "kernel_size": hex(kernel_size),
         "kernel_actual": hex(kernel_actual), "kernel_sha256": sha256(kernel),
@@ -344,7 +363,7 @@ def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=Fals
         "fdt_size": hex(len(fdt)), "fdt_sha256": sha256(fdt), "r2": "0x45980000",
         "cmdline": cmdline.rstrip(b"\0").decode(), "android_id": bytes(out[576:596]).hex(),
         "bundle_size": len(out), "bundle_sha256": sha256(out),
-        "entry_thumb": hex(entry_thumb), "stock_loader": STOCK_LOADER,
+        "entry_thumb": hex(entry_thumb), "stock_loader": _stock_loader(profile),
         "telemetry": [], "persistent_operations": [],
         "custom_stage": "lk-loader" if lk_loader else stage,
         "stage_canary": canary, "mmu_off": mmu_off, "lk_loader": lk_loader,
@@ -367,6 +386,7 @@ def main(argv=None):
     parser.add_argument("--ramdisk", type=Path, help="Mini-Linux gzip/newc initramfs (.cpio.gz)")
     parser.add_argument("--slot", choices=("a", "b"), required=True)
     parser.add_argument("--board", choices=("crumpet", "doebrite"), default="crumpet", help="Target Echo MT8167 board (default: crumpet)")
+    parser.add_argument("--lk-build", help="Target LK build descriptor reported by getvar:lk_build_desc (defaults to the 2023 build for the board)")
     parser.add_argument("--output", required=True, type=Path, help="Output .bin")
     parser.add_argument("--stage", choices=("minimal", "dpc", "direct"), default="minimal", help="Project-owned direct stage (default), deferred-DPC stage, or LK loader experiment")
     parser.add_argument("--canary", choices=("entry", "copy", "cache", "mmu", "verify", "cleanup"), help="Diagnostic only: reset at the selected stage milestone instead of entering Linux")
@@ -393,7 +413,7 @@ def main(argv=None):
             raise ValueError("Provide --ramdisk <initramfs.cpio.gz> (or legacy --recovery <recovery.img>)")
         if args.fsync_fix:
             ramdisk = patch_fsync(ramdisk)
-        result, manifest = build(kernel, fdt, ramdisk, args.slot, stage=args.stage, canary=args.canary, mmu_off=args.mmu_off, lk_loader=args.lk_loader, board=args.board, readonly=args.readonly)
+        result, manifest = build(kernel, fdt, ramdisk, args.slot, stage=args.stage, canary=args.canary, mmu_off=args.mmu_off, lk_loader=args.lk_loader, board=args.board, readonly=args.readonly, lk_build=args.lk_build)
         manifest["fdt_source"] = f"kernel-zImage appended {args.board} PVT at {fdt_offset:#x}"
         manifest["sources"] = {
             "recovery": str(args.recovery.resolve()) if args.recovery else None,

@@ -1,4 +1,5 @@
 """IDME and FDT helpers."""
+import hashlib
 import re
 import struct
 from build_echo_fastboot import be32, fdt_properties
@@ -82,3 +83,73 @@ def serialize_fdt(template, nodes):
     if fdt_properties(result) != nodes:
         raise ValueError("FDT serialization changed properties")
     return result
+
+
+def validate_bundle_bootargs(payload, metadata, *, require_readonly=False):
+    for key in metadata:
+        if key != "readonly" and key.lower() == "readonly":
+            raise ValueError(f"Ambiguous readonly key in bundle manifest: {key!r}")
+    if "readonly" in metadata:
+        if not isinstance(metadata["readonly"], bool):
+            raise ValueError(f"Bundle manifest readonly must be a boolean, got {type(metadata['readonly']).__name__}")
+        manifest_readonly = metadata["readonly"]
+    else:
+        manifest_readonly = False
+    if require_readonly and not manifest_readonly:
+        raise ValueError("Read-only mode requires a read-only recovery bundle")
+    if len(payload) >= 576:
+        raw_hdr_cmd = payload[64:576]
+        if b"\0" not in raw_hdr_cmd:
+            raise ValueError("Bundle boot header cmdline is not NUL-terminated")
+        hdr_cmdline = raw_hdr_cmd.split(b"\0", 1)[0]
+        if any(b < 0x20 or b > 0x7E for b in hdr_cmdline):
+            raise ValueError("Bundle boot header cmdline contains non-printable or control characters")
+        hdr_readonly = b"echo.readonly=1" in hdr_cmdline.split(b" ")
+        if manifest_readonly != hdr_readonly:
+            raise ValueError("Bundle readonly metadata disagrees with embedded boot cmdline")
+        if "cmdline" in metadata:
+            if not isinstance(metadata["cmdline"], str) or metadata["cmdline"].encode("ascii", errors="strict") != hdr_cmdline:
+                raise ValueError("Bundle manifest cmdline disagrees with embedded boot cmdline")
+    elif manifest_readonly:
+        raise ValueError("Bundle payload too short to verify readonly boot cmdline")
+    needs_fdt = (
+        payload[:8] == b"ANDROID!"
+        or len(payload) > 0x980000
+        or manifest_readonly
+        or any(k in metadata for k in ("fdt_size", "fdt_offset", "fdt_sha256"))
+    )
+    fdt_nodes = None
+    if needs_fdt:
+        if len(payload) < 576:
+            raise ValueError("Bundle payload too short to verify boot header and FDT")
+        if "fdt_offset" not in metadata or "fdt_size" not in metadata:
+            raise ValueError("Bundle manifest missing fdt_offset or fdt_size")
+        raw_off = metadata["fdt_offset"]
+        raw_size = metadata["fdt_size"]
+        if isinstance(raw_off, bool) or not isinstance(raw_off, (int, str)) or isinstance(raw_size, bool) or not isinstance(raw_size, (int, str)):
+            raise ValueError("Invalid bundle FDT geometry")
+        fdt_off = int(raw_off, 0) if isinstance(raw_off, str) else raw_off
+        fdt_size = int(raw_size, 0) if isinstance(raw_size, str) else raw_size
+        if fdt_off != 0x980000 or fdt_size <= 0 or fdt_off + fdt_size > len(payload):
+            raise ValueError("Invalid bundle FDT geometry")
+        fdt_blob = payload[fdt_off:fdt_off + fdt_size]
+        if "fdt_sha256" in metadata and hashlib.sha256(fdt_blob).hexdigest() != metadata["fdt_sha256"]:
+            raise ValueError("Bundle FDT SHA-256 differs from manifest")
+        fdt_nodes = fdt_properties(fdt_blob)
+        chosen_nodes = [n for n in fdt_nodes if n == "/chosen" or n.startswith("/chosen@")]
+        if chosen_nodes != ["/chosen"]:
+            raise ValueError(f"Bundle FDT must contain only /chosen (found: {chosen_nodes!r})")
+        fdt_bootargs = fdt_nodes["/chosen"].get("bootargs")
+        if fdt_bootargs is None:
+            raise ValueError("Bundle FDT missing /chosen/bootargs")
+        if not fdt_bootargs.endswith(b"\0") or b"\0" in fdt_bootargs[:-1]:
+            raise ValueError("Bundle FDT /chosen/bootargs must be canonically NUL-terminated")
+        fdt_cmdline = fdt_bootargs[:-1]
+        if any(b < 0x20 or b > 0x7E for b in fdt_cmdline):
+            raise ValueError("Bundle FDT /chosen/bootargs contains non-printable or control characters")
+        if fdt_cmdline != hdr_cmdline:
+            raise ValueError("Bundle boot header cmdline disagrees with embedded FDT bootargs")
+        fdt_readonly = b"echo.readonly=1" in fdt_cmdline.split(b" ")
+        if manifest_readonly != fdt_readonly:
+            raise ValueError("Bundle readonly metadata disagrees with embedded FDT bootargs")
+    return manifest_readonly, fdt_nodes

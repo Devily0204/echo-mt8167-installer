@@ -1,4 +1,6 @@
 """Device firmware profile helpers."""
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -24,6 +26,8 @@ READ = 0x213b95
 READ_COMMANDS = (0, 5, 0x30, 0x70, 0x90, 0xe0, 0xec, 0xee, 0xff)
 REQUIRED_PARTITIONS = {
     "brhgptpl_0": (0, 0x40000),
+    "lk_a": (0x100000, 0x180000),
+    "lk_b": (0x280000, 0x180000),
     "idme_nand": (0x600000, 0x200000),
     "misc": (0xa00000, 0x200000),
     "tee1": (0xe00000, 0x500000),
@@ -99,6 +103,7 @@ def build_block4_bootstrap(donor_preloader: bytes) -> bytes:
 def get_stock_profiles() -> list[dict]:
     primary = {
         "name": "ns6571",
+        "boot0_gfh_end": STOCK_REF["boot0_gfh_end"],
         "boot0_tail_sha256": STOCK_REF["boot0_tail_sha256"],
         "boot0_after_donor_sha256": STOCK_REF["boot0_after_donor_sha256"],
         "oem_code_sha256": DERIVED["oem_code.bin"],
@@ -114,18 +119,121 @@ def get_stock_profiles() -> list[dict]:
     return [primary] + extras
 
 
-def select_firmware_bridge(atf_size: int = 0xD600) -> bytes:
+_BRIDGE_OEM_VARIANTS = {
+    # NS6571/6566/6565 and NS6561 share identical preloader symbol and SRAM BSS addresses.
+    "c9c9da590777086f95c12ef7471dfc333bd1b6f5c5e7cf512223394e91327cc7": "ns6571",
+    "6f242ad255ba51ac92d992af5dd9104fd386a98a5c23543ad6b55ae5186512a2": "ns6571",
+    # NS6555/4307 through NS6559/4660 preloader symbol and SRAM BSS layout.
+    "7dc50818068a01fb022e363166d64c2a299ff3d9e20437db271deb359f34ae1e": "ns6555",
+    # NS6548/3252 preloader symbol and SRAM BSS layout.
+    "6a79c5a7ac2022b35f51d5fb4fc5f012209d4375b2f405d56bfbef6281c533fe": "ns6548",
+}
+
+# Per-OEM-preloader patches for firmware_bridge.bin:
+# relocates preloader function/data addresses (0x20xxxx-0x22xxxx) and SRAM BSS
+# globals (0x10xxxx), using unused zero-filled literal pool slots at 0x0680..0x0690
+# for targets whose deltas from sb/r7 do not fit in a single ARM rotated immediate.
+_BRIDGE_OEM_PATCHES = {
+    "ns6571": (),
+    "ns6555": (
+        (0x0074, 0xE3094CF4, 0xE3094744),  # r4 = 0x109744 (bss_end = r4 + 0xb8 = 0x1097fc)
+        (0x0094, 0xE3059E01, 0xE3059B99),  # sb = 0x215b99 (memcpy; memset = sb - 0x10)
+        (0x01B8, 0xE3011115, 0xE3001EAD),  # r1 = 0x210ead (mblock_init)
+        (0x01D4, 0xE3085C6C, 0xE30856C0),  # r5 = 0x1086c0
+        (0x0200, 0xE3030C68, 0xE30306BC),  # r0 = 0x1036bc
+        (0x0238, 0xE2890E71, 0xE59F0440),  # ldr r0, [pc, #0x440] -> 0x0680 (atf_init)
+        (0x0680, 0x00000000, 0x00216291),
+        (0x0260, 0xE2891E63, 0xE59F141C),  # ldr r1, [pc, #0x41c] -> 0x0684 (tee_alloc)
+        (0x0684, 0x00000000, 0x002161B1),
+        (0x0288, 0xE595106C, 0xE5951068),  # ldr r1, [r5, #0x68] (0x108728)
+        (0x0298, 0x05950074, 0x05950070),  # ldreq r0, [r5, #0x70] (0x108730)
+        (0x02E4, 0xE3026D9C, 0xE3026C30),  # r6 = 0x222c30 (key_data)
+        (0x02EC, 0xE30A8B71, 0xE30A88F1),  # r8 = 0x21a8f1 (mtee_verify)
+        (0x0400, 0xE3057DF1, 0xE3057B89),  # r7 = 0x215b89 (memset)
+        (0x0420, 0xE2871E56, 0xE59F1260),  # ldr r1, [pc, #0x260] -> 0x0688 (atf_set1)
+        (0x0688, 0x00000000, 0x002160E9),
+        (0x042C, 0xE2872D16, 0xE59F2258),  # ldr r2, [pc, #0x258] -> 0x068c (atf_set_meid)
+        (0x068C, 0x00000000, 0x00216109),
+        (0x0438, 0xE2870E73, 0xE59F0250),  # ldr r0, [pc, #0x250] -> 0x0690 (atf_finalize)
+        (0x0690, 0x00000000, 0x002162A1),
+        (0x0504, 0xE3066809, 0xE30665C9),  # r6 = 0x2165c9 (uart_fn1)
+        (0x0514, 0xE38610B0, 0xE28610B0),  # add r1, r6, #0xb0 -> 0x216679 (uart_fn2)
+        (0x0534, 0xE3862044, 0xE2862044),  # add r2, r6, #0x44 -> 0x21660d (uart_baud)
+        (0x0584, 0xE3030C50, 0xE30306A4),  # r0 = 0x1036a4
+        (0x0594, 0xE30E33AD, 0xE30E3315),  # r3 = 0x20e315 (bldr_jump)
+    ),
+    "ns6548": (
+        (0x0074, 0xE3094CF4, 0xE3094744),  # r4 = 0x109744 (bss_end = r4 + 0xb8 = 0x1097fc)
+        (0x0094, 0xE3059E01, 0xE3059B71),  # sb = 0x215b71 (memcpy; memset = sb - 0x10)
+        (0x01B8, 0xE3011115, 0xE3001E85),  # r1 = 0x210e85 (mblock_init)
+        (0x01D4, 0xE3085C6C, 0xE30856C0),  # r5 = 0x1086c0
+        (0x0200, 0xE3030C68, 0xE30306BC),  # r0 = 0x1036bc
+        (0x0238, 0xE2890E71, 0xE59F0440),  # ldr r0, [pc, #0x440] -> 0x0680 (atf_init)
+        (0x0680, 0x00000000, 0x00216251),
+        (0x0260, 0xE2891E63, 0xE59F141C),  # ldr r1, [pc, #0x41c] -> 0x0684 (tee_alloc)
+        (0x0684, 0x00000000, 0x00216171),
+        (0x0288, 0xE595106C, 0xE5951068),  # ldr r1, [r5, #0x68] (0x108728)
+        (0x0298, 0x05950074, 0x05950070),  # ldreq r0, [r5, #0x70] (0x108730)
+        (0x02E4, 0xE3026D9C, 0xE3026BA0),  # r6 = 0x222ba0 (key_data)
+        (0x02EC, 0xE30A8B71, 0xE30A88AD),  # r8 = 0x21a8ad (mtee_verify)
+        (0x0400, 0xE3057DF1, 0xE3057B61),  # r7 = 0x215b61 (memset)
+        (0x0420, 0xE2871E56, 0xE59F1260),  # ldr r1, [pc, #0x260] -> 0x0688 (atf_set1)
+        (0x0688, 0x00000000, 0x002160A9),
+        (0x042C, 0xE2872D16, 0xE59F2258),  # ldr r2, [pc, #0x258] -> 0x068c (atf_set_meid)
+        (0x068C, 0x00000000, 0x002160C9),
+        (0x0438, 0xE2870E73, 0xE59F0250),  # ldr r0, [pc, #0x250] -> 0x0690 (atf_finalize)
+        (0x0690, 0x00000000, 0x00216261),
+        (0x0504, 0xE3066809, 0xE3066589),  # r6 = 0x216589 (uart_fn1)
+        (0x0514, 0xE38610B0, 0xE28610B0),  # add r1, r6, #0xb0 -> 0x216639 (uart_fn2)
+        (0x0534, 0xE3862044, 0xE2862044),  # add r2, r6, #0x44 -> 0x2165cd (uart_baud)
+        (0x0584, 0xE3030C50, 0xE30306A4),  # r0 = 0x1036a4
+        (0x0594, 0xE30E33AD, 0xE30E32ED),  # r3 = 0x20e2ed (bldr_jump)
+    ),
+}
+
+
+def _resolve_bridge_variant(oem_code_sha256: str | None) -> str:
+    if oem_code_sha256 is None:
+        return "ns6571"
+    variant = _BRIDGE_OEM_VARIANTS.get(oem_code_sha256)
+    if variant is not None:
+        return variant
+    if oem_code_sha256 == DERIVED["oem_code.bin"]:
+        return "ns6571"
+    for prof in get_stock_profiles():
+        if prof.get("oem_code_sha256") == oem_code_sha256:
+            explicit = prof.get("bridge_variant")
+            if explicit in _BRIDGE_OEM_PATCHES:
+                return explicit
+            raise ValueError(
+                f"stock profile {prof.get('name', '?')!r} is missing a qualified bridge_variant "
+                f"for OEM preloader {oem_code_sha256}"
+            )
+    raise ValueError(f"unsupported OEM preloader for firmware bridge: {oem_code_sha256}")
+
+
+def select_firmware_bridge(
+    atf_size: int = 0xD600,
+    tee_size: int = 0x232C00,
+    *,
+    oem_code_sha256: str | None = None,
+) -> bytes:
     raw = asset("firmware_bridge.bin")
-    if atf_size == 0xD600:
-        return raw
-    if atf_size != 0xE600:
+    if atf_size not in (0xD600, 0xE600):
         raise ValueError(f"unsupported ATF container size for firmware bridge: {atf_size:#x}")
+    if tee_size not in (0x232C00, 0x232E00):
+        raise ValueError(f"unsupported TEE container size for firmware bridge: {tee_size:#x}")
+    variant = _resolve_bridge_variant(oem_code_sha256)
     bridge = bytearray(raw)
-    patches = (
-        (0x02C4, 0xE3A02CD6, 0xE3A02CE6),
-        (0x02D4, 0xE2861B36, 0xE2861B3A),
-        (0x0500, 0x1AFFFFB8, 0xE320F000),
-    )
+    patches = list(_BRIDGE_OEM_PATCHES[variant])
+    if atf_size == 0xE600:
+        patches += [
+            (0x02C4, 0xE3A02CD6, 0xE3A02CE6),
+            (0x02D4, 0xE2861B36, 0xE2861B3A),
+            (0x0500, 0x1AFFFFB8, 0xE320F000),
+        ]
+    if tee_size == 0x232E00:
+        patches.append((0x02D0, 0xE3022C00, 0xE3022E00))
     for offset, old_word, new_word in patches:
         actual = struct.unpack_from("<I", bridge, offset)[0]
         if actual != old_word:
@@ -134,12 +242,54 @@ def select_firmware_bridge(atf_size: int = 0xD600) -> bytes:
     return bytes(bridge)
 
 
+def _normalize_erased_tail(data: bytes, pad_start: int) -> bytes:
+    """Normalize a strictly monotonic 0x00* followed by 0xFF* suffix starting at pad_start."""
+    if not 0 <= pad_start <= len(data):
+        return data
+    trailing = data[pad_start:]
+    zero_prefix = trailing.rstrip(b"\xff")
+    if zero_prefix == bytes(len(zero_prefix)):
+        return data[:pad_start] + bytes(len(trailing))
+    return data
+
+
+def canonical_boot0_tail(boot0: bytes) -> bytes:
+    """Return Boot0[0x8000:] with verified trailing erased-NAND (0xFF) padding
+    past the signed MTK GFH preloader end normalized to 0x00.
+
+    OTA-derived profiles expect 0x00 padding to 0x40000, while units whose
+    preloader was written only up to a sector boundary (e.g. 0x2cc00 on
+    NS6548/3252) leave the remaining unwritten flash as 0xFF. Only a monotonic
+    0x00* followed by 0xFF* suffix past the GFH length is normalized; any other
+    bytes or malformed GFH header are returned unchanged so SHA-256 checks fail
+    closed.
+    """
+    if 0x2D000 <= len(boot0) <= BLOCK and boot0[0x8000:0x8004] == b"MMM\x01":
+        gfh_end = 0x8000 + struct.unpack_from("<I", boot0, 0x8020)[0]
+        if 0x8300 < gfh_end <= 0x2D000:
+            return _normalize_erased_tail(boot0[0x8000:], gfh_end - 0x8000)
+    return boot0[0x8000:]
+
+
+def canonical_boot0_after_donor(boot0: bytes, donor_end: int, gfh_end: int | None) -> bytes:
+    """Return Boot0[donor_end:] with trailing erased-NAND (0xFF) padding past
+    the profile's original signed GFH endpoint normalized to 0x00.
+    """
+    after = boot0[donor_end:]
+    if (gfh_end is not None and len(boot0) == BLOCK
+            and boot0[0x8000:0x8004] == b"MMM\x01"
+            and 0x8300 < donor_end <= gfh_end <= 0x2D000):
+        return _normalize_erased_tail(after, gfh_end - donor_end)
+    return after
+
+
 def extract_oem_code_from_boot0(boot0: bytes, expected_sha: str | None = None) -> bytes:
     offset = STOCK_REF["oem_code_offset"]
     size = STOCK_REF["oem_code_size"]
     if len(boot0) < offset + size:
         raise ValueError("Boot0 too short to contain OEM preloader code")
-    oem = boot0[offset:offset + size]
+    tail = canonical_boot0_tail(boot0)
+    oem = tail[offset - 0x8000:offset - 0x8000 + size]
     target_sha = expected_sha if expected_sha is not None else DERIVED["oem_code.bin"]
     if _sha(oem) != target_sha:
         raise ValueError("Boot0 OEM preloader code hash mismatch")

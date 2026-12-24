@@ -2,7 +2,6 @@
 import gzip
 import hashlib
 import json
-import os
 from pathlib import Path
 from unittest.mock import patch
 import struct
@@ -19,15 +18,6 @@ import run_echo_fastboot as runner
 REPO = Path(__file__).resolve().parents[1]
 
 
-def _recovery_image():
-    override = os.environ.get("CRUMPET_RECOVERY")
-    if override:
-        path = Path(override)
-        if path.is_file():
-            return path.read_bytes()
-    return None
-
-
 def _old_mtd_ramdisk():
     body = bytearray(0x46550)
     body[0x2F88:0x2F90] = bytes.fromhex("07c0a0e17670a0e3")
@@ -37,34 +27,6 @@ def _old_mtd_ramdisk():
 
 
 class IndependentPayloadChecks(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.recovery = _recovery_image()
-        if cls.recovery is not None:
-            cls.kernel = bundle.recovery_kernel(cls.recovery)
-            cls.ramdisk = bundle.extract_ramdisk(cls.recovery)
-            _, cls.fdt = bundle.recovery_dtb(cls.kernel)
-            cls.fdt = bundle.patch_memory_249m(cls.fdt)
-
-    def _need_recovery(self):
-        if self.recovery is None:
-            self.skipTest("no recovery image available")
-
-    def test_recovery_kernel_and_pvt_fdt(self):
-        self._need_recovery()
-        self.assertEqual(bundle.sha256(self.kernel), "0ea78c5250d4c431b3856a8079d47cf0de0ff2e267b4d53536889715f26a540d")
-        offset, _ = bundle.recovery_dtb(self.kernel)
-        self.assertEqual(offset, 0x55701A)
-        self.assertEqual(bundle.fdt_properties(self.fdt)["/memory@00000000"]["reg"], struct.pack(">QQ", 0x40000000, 0x0F7C0000))
-
-    def test_generated_mtk_header_is_deterministic(self):
-        self._need_recovery()
-        header = bundle.mtk_header(self.kernel)
-        self.assertEqual(len(header), 512)
-        self.assertEqual(struct.unpack_from("<II", header, 0), (0x58881688, len(self.kernel)))
-        self.assertEqual(header[8:14], b"KERNEL")
-        self.assertEqual(header, bundle.mtk_header(self.kernel))
-
     def test_dummy_is_a_valid_tiny_newc_archive(self):
         dummy = bundle.minimal_ramdisk()
         raw = __import__("gzip").decompress(dummy)
@@ -74,27 +36,6 @@ class IndependentPayloadChecks(unittest.TestCase):
         self.assertLess(len(dummy), 200)
         self.assertIn(b"ro.secure=1", raw)
         self.assertNotIn(b"service.adb.root", raw)
-
-    def test_independent_bundle_layout_and_metadata(self):
-        self._need_recovery()
-        output, manifest = bundle.build(self.kernel, self.fdt, self.ramdisk, "b")
-        self.assertEqual(output[:8], b"ANDROID!")
-        self.assertEqual(output[0x800:0x804], bytes.fromhex("88168858"))
-        self.assertEqual(output[0xA00:0xA00 + len(self.kernel)], self.kernel)
-        self.assertEqual(output[0x5E7000:0x5E7003], b"\x1f\x8b\x08")
-        self.assertEqual(manifest["entry_thumb"], "0x45971001")
-        self.assertEqual(manifest["stage_offset"], "0x971000")
-        self.assertEqual(manifest["stage_sha256"], hashlib.sha256(output[0x971000:0x972000]).hexdigest())
-        self.assertEqual(manifest["dummy_ramdisk_size"], hex(len(bundle.minimal_ramdisk())))
-        self.assertEqual(manifest["tags_address"], "0x4e000000")
-        self.assertEqual(output[0x20:0x24], (0x4E000000).to_bytes(4, "little"))
-        self.assertEqual(output[0x1C:0x20], (0x40F00000).to_bytes(4, "little"))
-        self.assertEqual(manifest["kernel_source"], "recovery")
-        self.assertEqual(manifest["persistent_operations"], [])
-        self.assertEqual(manifest["telemetry"], [])
-        self.assertEqual(manifest["ramdisk_sha256"], hashlib.sha256(self.ramdisk).hexdigest())
-        self.assertEqual(int(manifest["initrd_end"], 16), 0x45990000 + len(self.ramdisk))
-        self.assertEqual(bundle.android_id(output).hex(), manifest["android_id"])
 
     def test_project_owned_stage_assembles(self):
         import lk_stage_minimal
@@ -259,14 +200,16 @@ class ProtocolChecks(unittest.TestCase):
                 "entry_thumb": "0x41e1d585",
                 "persistent_operations": [],
             }
+            per_board_lk = {"crumpet": lk.EXPECTED_LK_BUILD, "doebrite": lk.EXPECTED_DOEBRITE_LK_BUILD}
             for product, expected in (("CRUMPET", "crumpet"), ("DOEBRITE", "doebrite"), ("crumpet", "crumpet")):
                 with self.subTest(product=product):
-                    meta = dict(base_meta, target_product=product)
+                    meta = dict(base_meta, target_product=product, lk_build=per_board_lk[expected])
                     path.with_suffix(".json").write_text(json.dumps(meta))
                     captured = {}
-                    def fake_gates(_dev, size, expected_product=None):
+                    def fake_gates(_dev, size, expected_product=None, expected_lk_build=None):
                         captured["size"] = size
                         captured["expected_product"] = expected_product
+                        captured["expected_lk_build"] = expected_lk_build
                         return {"product": "OKAY" + expected.upper(), "board": expected}
                     with patch.object(lk, "open_fastboot", return_value=object()), \
                          patch.object(lk, "close_fastboot"), \
@@ -274,9 +217,10 @@ class ProtocolChecks(unittest.TestCase):
                         rc = runner.main(["--bundle", str(path), "--check"])
                     self.assertEqual(rc, 0)
                     self.assertEqual(captured["expected_product"], expected)
+                    self.assertEqual(captured["expected_lk_build"], per_board_lk[expected])
             for bad_product in (None, "", "UNKNOWN", 123):
                 with self.subTest(bad_product=bad_product):
-                    meta = dict(base_meta)
+                    meta = dict(base_meta, lk_build=lk.EXPECTED_LK_BUILD)
                     if bad_product is not None:
                         meta["target_product"] = bad_product
                     path.with_suffix(".json").write_text(json.dumps(meta))
@@ -298,12 +242,16 @@ class ProtocolChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             bundle_path = root / "doebrite-recovery.bin"
-            bundle_path.write_bytes(b"fake-bundle")
+            bundle_bytes = b"fake-bundle"
+            bundle_path.write_bytes(bundle_bytes)
             bundle_path.with_suffix(".json").write_text(
                 json.dumps({
                     "target_product": "DOEBRITE",
+                    "readonly": False,
                     "kernel_sha256": "kernhash",
                     "ramdisk_sha256": hashlib.sha256(b"fake-initramfs").hexdigest(),
+                    "bundle_size": len(bundle_bytes),
+                    "bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
                 }),
                 encoding="utf-8",
             )

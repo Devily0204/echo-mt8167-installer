@@ -22,6 +22,7 @@ if str(HERE) not in sys.path:
 
 from build_echo_fastboot import be32, cpio_entries, fdt_properties, newc_record  # noqa: E402
 from firmware_formats import idme_records, serialize_fdt  # noqa: E402
+import lk_profiles  # noqa: E402
 
 SAFE_IDME_FIELDS = frozenset({
     "board_id",
@@ -36,6 +37,14 @@ SAFE_IDME_FIELDS = frozenset({
     "model_name",
     "hw_rev",
 })
+
+# Factory-default IDME values compiled verbatim into stock LK images. Still zeroed in
+# sanitized output, but not leak-search patterns: they would match every stock LK.
+STOCK_IDME_DEFAULT_SHA256 = {
+    "bt_mfg": "2eaf382c988e5e62bda33a3bd099bd1dc5b5fa24810ac3c9cd9f67632208e2d3",
+    "wifi_mfg": "2894bb81ddc70e2d4cac394fa06004fede13c3b80728a531fcb6ab52b5f1873e",
+    "charger_det": "7e071fd9b023ed8f18458a73613a0834f6220bd5cc50357ba3493c6040a9ea8c",  # "00000000"
+}
 
 SENSITIVE_KEY_TOKENS = (
     "serial",
@@ -88,7 +97,7 @@ BIN_DSN_RE = re.compile(rb"(?<![0-9A-Za-z])G0[0-9A-Z]{14}(?![0-9A-Za-z])")
 PUBKEY_LEAK_RE = re.compile(r"(?:ssh-rsa\s+[A-Za-z0-9+/=]{20,}|QAAA[A-Za-z0-9+/=]{20,})")
 BIN_PUBKEY_LEAK_RE = re.compile(rb"(?:ssh-rsa\s+[A-Za-z0-9+/=]{20,}|QAAA[A-Za-z0-9+/=]{20,})")
 INITRD_RE = re.compile(r"\binitrd=(0x[0-9a-fA-F]+|\d+),(0x[0-9a-fA-F]+|\d+)\b")
-CMDLINE_SERIAL_RE = re.compile(r"(androidboot\.serialno=)([^\s]+)")
+CMDLINE_SERIAL_RE = re.compile(r'(androidboot\.serialno=)([^\s"]+)')
 PROP_SERIAL_RE = re.compile(r"(\[(?:ro\.serialno|ro\.boot\.serialno|persist\.sys\.serialno)\]: \[)([^\]]*)(\])")
 
 
@@ -137,6 +146,8 @@ def collect_idme_secrets(idme_bytes: Optional[bytes]) -> Set[str]:
         if name in SAFE_IDME_FIELDS:
             continue
         raw = rec.get("value", b"").rstrip(b"\x00")
+        if _sha256(raw) == STOCK_IDME_DEFAULT_SHA256.get(name):
+            continue
         try:
             text = raw.decode("ascii").strip()
         except UnicodeDecodeError:
@@ -319,6 +330,13 @@ def analyze_fdt(fdt_bytes: bytes, extra_secrets: Set[str]) -> Dict[str, Any]:
     return info
 
 
+def _extract_build_strings(buf: bytes) -> List[str]:
+    builds = sorted({m.group(0).decode("ascii") for m in LK_BUILD_RE.finditer(buf)})
+    if not builds:
+        builds = sorted({m.group(0).decode("ascii") for m in GENERIC_BUILD_TS_RE.finditer(buf)})
+    return builds
+
+
 def analyze_lk(lk_bytes: bytes) -> Dict[str, Any]:
     info: Dict[str, Any] = {
         "partition_size": len(lk_bytes),
@@ -337,10 +355,7 @@ def analyze_lk(lk_bytes: bytes) -> Dict[str, Any]:
             }
             search_buf = body
 
-    builds = sorted({m.group(0).decode("ascii") for m in LK_BUILD_RE.finditer(search_buf)})
-    if not builds:
-        builds = sorted({m.group(0).decode("ascii") for m in GENERIC_BUILD_TS_RE.finditer(search_buf)})
-    info["detected_build_strings"] = builds
+    info["detected_build_strings"] = _extract_build_strings(search_buf)
     return info
 
 
@@ -561,7 +576,7 @@ def _is_private_fdt_prop(node: str, key: str) -> bool:
     if node.startswith("/idme/"):
         field = node[len("/idme/"):].split("/", 1)[0]
         return field not in SAFE_IDME_FIELDS and key != "permission"
-    if node == "/chosen" and key == "atag,devinfo":
+    if node == "/chosen" and key in ("atag,devinfo", "echomuse,lk-device-data", "echomuse,preloader-atags"):
         return True
     return False
 
@@ -1027,6 +1042,72 @@ def _find_partition_file(backup_dir: Path, name: str) -> Optional[Path]:
     return None
 
 
+def _check_firmware_support(output_dir: Path, board: str, active_slot: Optional[str], lk_info: Dict[str, Any]) -> List[Dict[str, str]]:
+    """List backed-up LK / Crumpet preloader / TEE2 images that match no qualified profile."""
+    if board not in ("crumpet", "doebrite"):
+        return []
+    findings: List[Dict[str, str]] = []
+
+    def _add(component: str, reason: str, file: str, detail: str) -> None:
+        findings.append({"component": component, "reason": reason, "file": file,
+                         "summary": f"{component}: {reason} ({detail}) [{file}]"})
+
+    for slot in ("lk_a", "lk_b"):
+        item = lk_info.get(slot)
+        # An erased inactive slot has neither an MTK header nor a build string.
+        if not item or not (item.get("mtk_header") or item["detected_build_strings"]):
+            continue
+        path = _find_partition_file(output_dir, slot)
+        if lk_profiles.find_profile_for_lk(path.read_bytes(), board=board, require_full_partition=True) is None:
+            builds = ", ".join(item["detected_build_strings"]) or "no build string"
+            digest = (item.get("mtk_header") or {}).get("body_sha256") or item["partition_sha256"]
+            _add(slot, "unknown LK build", path.name, f"{builds}, sha256={digest[:12]}, active slot: {active_slot or 'unknown'}")
+
+    boot0_file = _find_partition_file(output_dir, "brhgptpl_0")
+    tee2_file = _find_partition_file(output_dir, "tee2")
+    if board != "crumpet" or not boot0_file or not tee2_file:
+        return findings
+
+    from firmware_profile import BLOCK, STOCK_REF, canonical_boot0_after_donor, canonical_boot0_tail, get_stock_profiles
+    from install_bootchain import match_tee2_profiles
+    profiles = get_stock_profiles()
+    boot0, tee2 = boot0_file.read_bytes(), tee2_file.read_bytes()
+    boot0_names: Set[str] = set()
+    brlyt_sha = _sha256(boot0[:0x2000])
+    if len(boot0) == BLOCK and boot0[0x8000:0x8004] == b"MMM\x01":
+        tail_sha = _sha256(canonical_boot0_tail(boot0))
+        if brlyt_sha == STOCK_REF["boot0_brlyt_sha256"]:
+            boot0_names = {p["name"] for p in profiles if p["boot0_tail_sha256"] == tail_sha}
+            # EchoMuse-installed units: NS6548 donor preloader followed by the original preloader's tail.
+            donor = next(p for p in profiles if p["name"] == "ns6548")
+            end = donor["boot0_gfh_end"]
+            if _sha256(boot0[0x8000:end] + bytes(BLOCK - end)) == donor["boot0_tail_sha256"]:
+                boot0_names |= {p["name"] for p in profiles
+                                if _sha256(canonical_boot0_after_donor(boot0, end, p.get("boot0_gfh_end"))) == p["boot0_after_donor_sha256"]}
+    else:
+        tail_sha = _sha256(boot0)
+    if not boot0_names:
+        builds = ", ".join(_extract_build_strings(boot0[0x8000:])) or "no build string"
+        _add("brhgptpl_0", "unknown preloader", boot0_file.name, f"{builds}, sha256={tail_sha[:12]}, brlyt={brlyt_sha[:12]}")
+    try:
+        tee2_names = {p["name"] for p, _ in match_tee2_profiles(tee2)}
+    except ValueError:
+        _add("tee2", "unknown TEE2", tee2_file.name, f"sha256={_sha256(tee2)[:12]}")
+    else:
+        if boot0_names and not boot0_names & tee2_names:
+            _add("brhgptpl_0+tee2", "unknown preloader/TEE2 combination", f"{boot0_file.name}, {tee2_file.name}",
+                 f"preloader={'/'.join(sorted(boot0_names))}, tee2={'/'.join(sorted(tee2_names))}")
+    return findings
+
+
+def _unknown_firmware_guidance(report: Dict[str, Any]) -> str:
+    issue = "opening an issue at https://github.com/Devily0204/echo-mt8167-installer/issues to let us know how we can reach out to you"
+    bkp = report.get("backup") or {}
+    if bkp.get("backup_type") == "privacy" and bkp.get("state") == "complete":
+        return f"Please consider {issue} (this privacy backup is already sanitized)."
+    return f"Please consider creating a sanitized privacy backup (Mode 0) and {issue}."
+
+
 def build_report(
     output_dir: Path,
     *,
@@ -1158,6 +1239,8 @@ def build_report(
             if "cmdline" in bitem:
                 bitem["cmdline"] = omit_reason
 
+    board = str((recovery_info or {}).get("device") or (fb_sanitized or {}).get("product") or "").lower()
+    active_slot = (recovery_info or {}).get("active_slot")
     report: Dict[str, Any] = {
         "format": "echo-mt8167-device-report-v1",
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -1173,6 +1256,7 @@ def build_report(
         "boot_slots": boot_info or None,
         "proc_mtd": proc_mtd,
         "backup": backup_manifest,
+        "unknown_firmware": _check_firmware_support(output_dir, board, active_slot, lk_info),
     }
 
     report_json_path = output_dir / "device-report.json"
@@ -1343,6 +1427,12 @@ def format_report_text(report: Dict[str, Any]) -> str:
         lines.append(f"- Partition count backed up: {len(bkp.get('partitions') or [])}")
         lines.append("")
 
+    if report.get("unknown_firmware"):
+        lines.append("## 11. Unknown Firmware")
+        lines.extend(f"- {item['summary']}" for item in report["unknown_firmware"])
+        lines.append(_unknown_firmware_guidance(report))
+        lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1397,6 +1487,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"  Fastboot: product={fb.get('product') or '?'} lk={fb.get('lk_build_desc') or '?'} supported={fb.get('ram_recovery_supported')}")
     if idme.get("board_id"):
         print(f"  IDME board_id: {idme['board_id']}")
+    if report["unknown_firmware"]:
+        print("\nNOTE: Unknown firmware version detected in this backup:")
+        for item in report["unknown_firmware"]:
+            print(f"  - {item['summary']}")
+        print("  " + _unknown_firmware_guidance(report))
     return 0
 
 

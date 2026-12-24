@@ -15,6 +15,7 @@ import time
 import usb.backend.libusb1
 
 import lk_fastboot as lk
+import lk_profiles
 
 
 def adb_environment():
@@ -49,7 +50,7 @@ def adb_devices(adb):
     return rows
 
 
-def load_bundle(path):
+def load_bundle(path, require_readonly=False):
     path = path.resolve()
     metadata = json.loads(path.with_suffix(".json").read_text(encoding="utf-8-sig"))
     payload = path.read_bytes()
@@ -61,9 +62,30 @@ def load_bundle(path):
         raise ValueError("Bundle SHA-256 differs from manifest")
     if "entry_thumb" not in metadata:
         raise ValueError("Bundle manifest has no handoff entry")
-    if int(metadata["entry_thumb"], 0) not in (lk.LOADER_ENTRY_THUMB, 0x45971001):
+    allowed_entries = set(lk_profiles.all_loader_entry_thumbs()) | {0x45971001}
+    if int(metadata["entry_thumb"], 0) not in allowed_entries:
         raise ValueError(f"Unknown handoff entry: {metadata['entry_thumb']}")
+    from firmware_formats import validate_bundle_bootargs
+    validate_bundle_bootargs(payload, metadata, require_readonly=require_readonly)
     return payload, metadata
+
+
+def _bundle_lk_build(metadata):
+    found = {}
+    for key in ("lk_build", "lk_build_desc", "target_lk_build"):
+        value = metadata.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Invalid {key} in bundle manifest: {value!r}")
+        found[key] = lk_profiles.normalize_build(value)
+    if not found:
+        return None
+    unique = set(found.values())
+    if len(unique) > 1:
+        detail = ", ".join(f"{k}={v!r}" for k, v in found.items())
+        raise ValueError(f"Contradictory LK build fields in bundle manifest: {detail}")
+    return next(iter(unique))
 
 
 def wait_for_recovery(adb, expected_serial, expected_version, timeout_seconds):
@@ -121,6 +143,8 @@ def main(argv=None):
     parser.add_argument("--serial", default="0123456789ABCDEF")
     parser.add_argument("--recovery-version", default="mini-1")
     parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--readonly", action="store_true",
+                        help="require a verified read-only recovery bundle before Fastboot handoff")
     parser.add_argument("--log", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
@@ -152,26 +176,43 @@ def main(argv=None):
             return 0
         if args.detect_board:
             board, fastboot_info = lk.detect_board()
-            result.update(success=True, board=board, fastboot=fastboot_info)
+            result.update(success=True, board=board, lk_build=fastboot_info.get("lk_build"),
+                          fastboot=fastboot_info)
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0
         if args.bundle is None:
             raise RuntimeError("--bundle is required for --check/--execute")
-        payload, metadata = load_bundle(args.bundle)
+        payload, metadata = load_bundle(args.bundle, require_readonly=args.readonly)
         result["bundle_sha256"] = metadata["bundle_sha256"]
         raw_product = metadata.get("target_product")
         expected_product = raw_product.strip().lower() if isinstance(raw_product, str) else ""
         if expected_product not in ("crumpet", "doebrite"):
             raise ValueError(f"Bundle manifest missing or unsupported target_product: {raw_product!r}")
+        raw_board = metadata.get("board")
+        if raw_board is not None:
+            if not isinstance(raw_board, str) or raw_board.strip().lower() != expected_product:
+                raise ValueError(
+                    f"Contradictory board ({raw_board!r}) and target_product ({raw_product!r}) in bundle manifest"
+                )
+        expected_lk_build = _bundle_lk_build(metadata)
+        if expected_lk_build is None:
+            raise ValueError("Bundle manifest missing lk_build; rebuild the RAM recovery bundle for this LK")
+        profile = lk_profiles.get_profile(expected_lk_build, expected_product)
+        result["lk_build"] = profile.build
+        entry_thumb = int(metadata["entry_thumb"], 0)
+        if entry_thumb not in (0x45971001, profile.symbol("loader_entry_thumb")):
+            raise ValueError(f"Bundle handoff entry {metadata['entry_thumb']} does not match LK build {profile.build}")
         if args.check:
             device = lk.open_fastboot()
             try:
-                result["fastboot"] = lk.gates(device, len(payload), expected_product=expected_product)
+                result["fastboot"] = lk.gates(device, len(payload), expected_product=expected_product,
+                                              expected_lk_build=profile.build)
             finally:
                 lk.close_fastboot(device)
             result["success"] = True
         else:
-            handoff = lk.execute_bundle(payload, int(metadata["entry_thumb"], 0), expected_product=expected_product)
+            handoff = lk.execute_bundle(payload, entry_thumb, expected_product=expected_product,
+                                        expected_lk_build=profile.build)
             result.update(handoff)
             if not handoff.get("success"):
                 raise RuntimeError(f"Handoff failed during {handoff.get('phase')}: {handoff.get('detail')}")
