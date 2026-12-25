@@ -308,7 +308,7 @@ def detect_linux_fastboot_sysfs(sysfs_root: Path = Path("/sys/bus/usb/devices"),
     return False, None, False
 
 
-def check_fastboot_interface(python_path: str) -> bool:
+def check_fastboot_interface(python_path: str, libusb_dir: Optional[Path] = None) -> bool:
     if sys.platform.startswith("linux"):
         found, devnode, rw_ok = detect_linux_fastboot_sysfs()
         if not found:
@@ -322,15 +322,30 @@ def check_fastboot_interface(python_path: str) -> bool:
             print("  sudo udevadm control --reload-rules && sudo udevadm trigger", flush=True)
         return True
 
-    # Fallback (macOS / other): probe via PyUSB
-    probe = subprocess.run(
-        [python_path, "-c",
-         f"import usb.core; dev = usb.core.find(idVendor=0x{FASTBOOT_VID:04x}, idProduct=0x{FASTBOOT_PID:04x}); raise SystemExit(0 if dev else 1)"],
-        capture_output=True,
+    # Fallback (macOS / other): probe via lk_fastboot so Homebrew/MacPorts libusb is discovered cleanly.
+    probe_code = (
+        "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+        "import lk_fastboot, usb.core; "
+        "d = Path(sys.argv[2]) if len(sys.argv) > 2 else None\n"
+        "try:\n"
+        "    dev = lk_fastboot.find_fastboot_device(d)\n"
+        "except (usb.core.NoBackendError, usb.core.USBError, RuntimeError) as err:\n"
+        "    print(err, file=sys.stderr); raise SystemExit(2)\n"
+        "raise SystemExit(0 if dev else 1)\n"
     )
+    cmd = [python_path, "-c", probe_code, str(Path(__file__).resolve().parent)]
+    if libusb_dir is not None:
+        cmd.append(str(libusb_dir.resolve()))
+    probe = subprocess.run(cmd, capture_output=True, text=True)
     if probe.returncode == 0:
         print("Detected Crumpet Fastboot USB device (0bb4:0c01).", flush=True)
         return True
+    if probe.returncode != 1:
+        detail = (probe.stderr or probe.stdout or "").strip()
+        print(f"Fastboot USB probe failed{f': {detail}' if detail else '.'}", flush=True)
+        if sys.platform == "darwin":
+            print("On macOS, install libusb via Homebrew ('brew install libusb') and avoid running under sudo.", flush=True)
+        return False
     print("Cannot see the Crumpet Fastboot USB device (0bb4:0c01).", flush=True)
     return False
 
@@ -903,7 +918,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                 if choice in ("r", "t"):
                     break
                 python_path = ensure_python_packages(python_path, [("usb.core", "pyusb")], bundle)
-                if check_fastboot_interface(python_path):
+                if check_fastboot_interface(*((python_path, args.libusb_dir) if args.libusb_dir else (python_path,))):
                     step = "Start RAM recovery"
                     if args.backup_only:
                         step = "Fastboot diagnostics"

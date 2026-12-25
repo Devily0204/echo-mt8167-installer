@@ -259,6 +259,49 @@ class ProtocolChecks(unittest.TestCase):
             found = install_echo.ensure_recovery_bundle("python", args, board="doebrite", bundle=root)
             self.assertEqual(found, bundle_path)
 
+    def test_macos_libusb_backend_discovery_and_errors(self):
+        import usb.core
+        fake_backend = object()
+
+        with tempfile.TemporaryDirectory() as folder:
+            hb = Path(folder) / "homebrew"
+            dylib = hb / "lib" / "libusb-1.0.dylib"
+            dylib.parent.mkdir(parents=True)
+            dylib.write_bytes(b"fake-dylib")
+
+            seen_paths = []
+            def fake_get_backend(find_library=None):
+                if find_library is None:
+                    return None
+                resolved = find_library("usb-1.0")
+                seen_paths.append(resolved)
+                return fake_backend if resolved == str(dylib) else None
+
+            # 1. macOS falls back to HOMEBREW_PREFIX / standard dylib paths when default get_backend() is None.
+            with patch.object(lk.sys, "platform", "darwin"), \
+                    patch.dict(lk.os.environ, {"HOMEBREW_PREFIX": str(hb)}, clear=False), \
+                    patch.object(lk, "_DARWIN_LIBUSB_PATHS", ()), \
+                    patch.object(lk.usb.backend.libusb1, "get_backend", side_effect=fake_get_backend), \
+                    patch.object(lk.usb.core, "find", return_value="DEV") as find_mock:
+                self.assertEqual(lk.find_fastboot_device(), "DEV")
+            self.assertEqual(seen_paths, [str(dylib)])
+            find_mock.assert_called_once_with(idVendor=lk.VID, idProduct=lk.PID, backend=fake_backend)
+
+            # 2. macOS with no dylib raises actionable NoBackendError mentioning brew install libusb.
+            with patch.object(lk.sys, "platform", "darwin"), \
+                    patch.dict(lk.os.environ, {"HOMEBREW_PREFIX": str(Path(folder) / "missing")}, clear=False), \
+                    patch.object(lk, "_DARWIN_LIBUSB_PATHS", ()), \
+                    patch.object(lk.usb.backend.libusb1, "get_backend", return_value=None):
+                with self.assertRaisesRegex(usb.core.NoBackendError, "brew install libusb"):
+                    lk.get_usb_backend()
+
+            # 3. Explicit libusb_dir loads platform library on macOS and fails closed if unloadable.
+            with patch.object(lk.sys, "platform", "darwin"), \
+                    patch.object(lk.usb.backend.libusb1, "get_backend", side_effect=fake_get_backend):
+                self.assertIs(lk.get_usb_backend(dylib.parent), fake_backend)
+                with self.assertRaisesRegex(RuntimeError, "Cannot load libusb"):
+                    lk.get_usb_backend(Path(folder) / "empty")
+
 
 if __name__ == "__main__":
     unittest.main()

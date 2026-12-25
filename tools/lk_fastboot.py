@@ -2,14 +2,25 @@
 from __future__ import annotations
 
 import hashlib
+import os
+from pathlib import Path
 import re
 import struct
+import sys
 import time
 
+import usb.backend.libusb1
 import usb.core
 import usb.util
 
 import lk_profiles
+
+_CONFIGURED_LIBUSB_DIR: Path | None = None
+_DARWIN_LIBUSB_PATHS = (
+    "/opt/homebrew/lib/libusb-1.0.dylib",
+    "/usr/local/lib/libusb-1.0.dylib",
+    "/opt/local/lib/libusb-1.0.dylib",
+)
 
 VID, PID = 0x0BB4, 0x0C01
 INTERFACE, EP_OUT, EP_IN, PACKET_SIZE = 0, 0x01, 0x81, 512
@@ -227,8 +238,48 @@ def getvar_all(device=None, timeout_ms=5000):
             close_fastboot(device)
 
 
+def configure_libusb(libusb_dir: Path | str | None) -> None:
+    """Set or clear an explicit directory used to locate libusb."""
+    global _CONFIGURED_LIBUSB_DIR
+    _CONFIGURED_LIBUSB_DIR = Path(libusb_dir).resolve() if libusb_dir is not None else None
+
+
+def get_usb_backend(libusb_dir: Path | str | None = None):
+    """Locate a working PyUSB libusb1 backend, including Homebrew/MacPorts paths on macOS."""
+    target_dir = Path(libusb_dir).resolve() if libusb_dir is not None else _CONFIGURED_LIBUSB_DIR
+    if target_dir is not None:
+        names = {"win32": ("libusb-1.0.dll",), "darwin": ("libusb-1.0.dylib", "libusb-1.0.0.dylib")}.get(
+            sys.platform, ("libusb-1.0.so.0", "libusb-1.0.so")
+        )
+        library = next((target_dir / n for n in names if (target_dir / n).is_file()), target_dir / names[0])
+        backend = usb.backend.libusb1.get_backend(find_library=lambda _n, p=str(library): p)
+        if backend is None:
+            raise RuntimeError(f"Cannot load libusb from {library}")
+        return backend
+
+    backend = usb.backend.libusb1.get_backend()
+    if backend is not None or sys.platform != "darwin":
+        return backend
+
+    hb = os.environ.get("HOMEBREW_PREFIX", "").strip()
+    candidates = ([str(Path(hb) / "lib/libusb-1.0.dylib")] if hb else []) + list(_DARWIN_LIBUSB_PATHS)
+    for cand in dict.fromkeys(candidates):
+        if Path(cand).is_file():
+            backend = usb.backend.libusb1.get_backend(find_library=lambda _n, p=cand: p)
+            if backend is not None:
+                return backend
+    raise usb.core.NoBackendError(
+        "No libusb backend available (install libusb via Homebrew: 'brew install libusb')"
+    )
+
+
+def find_fastboot_device(libusb_dir: Path | str | None = None):
+    backend = get_usb_backend(libusb_dir)
+    return usb.core.find(idVendor=VID, idProduct=PID, backend=backend)
+
+
 def open_fastboot():
-    device = usb.core.find(idVendor=VID, idProduct=PID)
+    device = find_fastboot_device()
     if device is None:
         raise RuntimeError(f"Fastboot device {VID:04x}:{PID:04x} not found")
     interface = device.get_active_configuration()[(INTERFACE, 0)]

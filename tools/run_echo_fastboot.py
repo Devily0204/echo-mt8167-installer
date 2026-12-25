@@ -12,8 +12,6 @@ import subprocess
 import sys
 import time
 
-import usb.backend.libusb1
-
 import lk_fastboot as lk
 import lk_profiles
 
@@ -165,10 +163,9 @@ def main(argv=None):
         if args.libusb_dir:
             if os.name == "nt":
                 dll_directory = os.add_dll_directory(str(args.libusb_dir.resolve()))
-                library = args.libusb_dir.resolve() / "libusb-1.0.dll"
-                if usb.backend.libusb1.get_backend(find_library=lambda name: str(library)) is None:
-                    raise RuntimeError(f"Cannot load libusb from {library}")
             os.environ["PATH"] = str(args.libusb_dir.resolve()) + os.pathsep + os.environ.get("PATH", "")
+            lk.configure_libusb(args.libusb_dir)
+            lk.get_usb_backend()
         if args.getvar_all:
             fastboot_info = lk.getvar_all()
             result.update(success=True, board=fastboot_info.get("board"), fastboot=fastboot_info)
@@ -226,6 +223,7 @@ def main(argv=None):
         result.update(success=False, error=type(exc).__name__, detail=str(exc))
         print(json.dumps(result, indent=2, ensure_ascii=False), file=sys.stderr)
     finally:
+        lk.configure_libusb(None)
         if dll_directory is not None:
             dll_directory.close()
         if args.log:
