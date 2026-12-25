@@ -65,6 +65,14 @@
       "expected_hex": "19f0d5fa",
       "replacement_hex": "012000bf",
       "patched_sha256": "c1b66a726923e33bd9496afea263c588c981454586dcc249e2bcba9d396f140a"
+    },
+    {
+      "name": "fireos-crumpet-2019-7565e2f6",
+      "source_sha256": "7565e2f6378d4d3eb6432f0784719cbdc1377c01ef043c90481249fef9f94526",
+      "offset": 1430,
+      "expected_hex": "19f0bdfa",
+      "replacement_hex": "012000bf",
+      "patched_sha256": "ce3d7e29feea0365b65e5b0000b32feaf1eed1def67113c5480f942054699579"
     }
   ]
 }
