@@ -461,6 +461,13 @@ class TestRootAdbBuilder(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     root_adb.build_root_adb_boot_image(bad_boot, sys_files, None, ota_only=True, assets_dir=assets)
 
+            # Fails cleanly when init.rc is EchoMuse/non-Stock FireOS
+            with self.assertRaisesRegex(ValueError, "not Stock FireOS"):
+                root_adb.build_root_adb_boot_image(
+                    src_boot, {**sys_files, "init.rc": b"import /init.environ.rc\non early-init\n    setprop echomuse.recovery_request 0\n"},
+                    None, ota_only=True, assets_dir=assets,
+                )
+
             # Fails cleanly when no OTA files exist at all
             with self.assertRaisesRegex(ValueError, "No Stock FireOS OTA service files"):
                 root_adb.build_root_adb_boot_image(
@@ -752,9 +759,10 @@ class TestRootAdbBuilder(unittest.TestCase):
 
         sess = root_adb._RecoverySession("adb", "ser")
         manifest = {"adbd_patches": []}
+        stock_init_rc = b"import /init.aosp.rc\n"
         good_sha = "a" * 64
 
-        def fake_shell_base(cmd, *, ota_probe_override=None):
+        def fake_shell_base(cmd, *, ota_probe_override=None, init_rc=stock_init_rc, adbd=b""):
             if "readlink -f" in cmd:
                 return "/dev/ubi1_0"
             if "ubiblock1_0" in cmd:
@@ -768,12 +776,19 @@ class TestRootAdbBuilder(unittest.TestCase):
                     return ota_probe_override if ota_probe_override is not None else "missing"
                 return "present"
             if "sha256sum " in cmd:
+                if "/init.rc" in cmd:
+                    return f"{root_adb.sha(init_rc)}  init.rc"
+                if "/sbin/adbd" in cmd and adbd:
+                    return f"{root_adb.sha(adbd)}  sbin/adbd"
                 return f"{good_sha}  file"
             return ""
 
+        def make_exec_out(init_rc=stock_init_rc, adbd=b""):
+            return lambda cmd: init_rc if "/init.rc" in cmd else (adbd if "/sbin/adbd" in cmd else b"")
+
         # 1. Truncated exec_out read on init.mt8516.rc -> inspection_error
         with patch.object(sess, "shell", side_effect=fake_shell_base), \
-                patch.object(sess, "exec_out", return_value=b""):
+                patch.object(sess, "exec_out", side_effect=make_exec_out()):
             info = sess.read_system_slot("a", manifest, fetch_bytes=False, ota_only=True)
         self.assertFalse(info["supported"])
         self.assertEqual(info["error_kind"], "inspection_error")
@@ -781,7 +796,7 @@ class TestRootAdbBuilder(unittest.TestCase):
 
         # 2. Empty probe response on optional OTA file -> inspection_error (NEVER no_ota_files)
         with patch.object(sess, "shell", side_effect=lambda c: fake_shell_base(c, ota_probe_override="")), \
-                patch.object(sess, "exec_out", return_value=b""):
+                patch.object(sess, "exec_out", side_effect=make_exec_out()):
             info_empty = sess.read_system_slot("a", manifest, fetch_bytes=False, ota_only=True)
         self.assertFalse(info_empty["supported"])
         self.assertEqual(info_empty["error_kind"], "inspection_error")
@@ -791,11 +806,37 @@ class TestRootAdbBuilder(unittest.TestCase):
         with patch.object(
             sess, "shell",
             side_effect=lambda c: fake_shell_base(c, ota_probe_override="error:ls: I/O error"),
-        ), patch.object(sess, "exec_out", return_value=b""):
+        ), patch.object(sess, "exec_out", side_effect=make_exec_out()):
             info_io = sess.read_system_slot("a", manifest, fetch_bytes=False, ota_only=True)
         self.assertFalse(info_io["supported"])
         self.assertEqual(info_io["error_kind"], "inspection_error")
         self.assertIn("could not probe", info_io["error"])
+
+        # 4. EchoMuse / non-Stock init.rc -> not_stock even when fingerprint & sbin/adbd match Stock FireOS
+        fake_adbd = b"A" * 64
+        adbd_manifest = {
+            "adbd_patches": [{
+                "name": "test-adbd",
+                "source_sha256": root_adb.sha(fake_adbd),
+                "offset": 0,
+                "expected_hex": "41414141",
+                "replacement_hex": "42424242",
+                "patched_sha256": root_adb.sha(b"BBBB" + b"A" * 60),
+            }],
+        }
+        for bad_init in (
+            b"# EchoMuse\nimport /init.environ.rc\non early-init\n    setprop echomuse.recovery_request 0\n",
+            b"# import /init.aosp.rc\nimport /init.environ.rc\n",
+            b"import /init.aosp.rc\n# EchoMuse overlay\n",
+        ):
+            for ota_only in (False, True):
+                with self.subTest(ota_only=ota_only, init_rc=bad_init[:24]), \
+                        patch.object(sess, "shell", side_effect=lambda c, b=bad_init: fake_shell_base(c, init_rc=b, adbd=fake_adbd)), \
+                        patch.object(sess, "exec_out", side_effect=make_exec_out(bad_init, fake_adbd)):
+                    info_em = sess.read_system_slot("a", adbd_manifest, fetch_bytes=False, ota_only=ota_only)
+                self.assertFalse(info_em["supported"])
+                self.assertEqual(info_em["error_kind"], "not_stock")
+                self.assertIn("not Stock FireOS", info_em["error"])
 
     def test_recovery_session_surfaces_stderr_on_command_error(self):
         from unittest.mock import patch

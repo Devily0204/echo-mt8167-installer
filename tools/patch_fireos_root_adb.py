@@ -232,6 +232,14 @@ WLAN_ADB_FIREWALL_RC_SNIPPET = (
 )
 
 
+_STOCK_INIT_AOSP_IMPORT_RE = re.compile(rb"^[ \t]*import[ \t]+/init\.aosp\.rc[ \t]*\r?$", re.MULTILINE)
+
+
+def _is_stock_fireos_init_rc(raw: bytes) -> bool:
+    """Return True only when init.rc is a Stock FireOS wrapper importing /init.aosp.rc (not EchoMuse/custom)."""
+    return bool(_STOCK_INIT_AOSP_IMPORT_RE.search(raw)) and b"echomuse" not in raw.lower()
+
+
 def disable_service_in_rc(raw: bytes, service_name: str) -> Optional[bytes]:
     """Comment out any `service <service_name> ...` section in an Android init .rc file,
     preserving all unrelated services, actions, and comments.
@@ -549,6 +557,8 @@ def build_root_adb_boot_image(
         allow_su_transition=(not ota_only),
     )
     original_init_rc = system_files["init.rc"]
+    if not _is_stock_fireos_init_rc(original_init_rc):
+        raise ValueError("system init.rc is not Stock FireOS (missing 'import /init.aosp.rc' or custom OS)")
     import_rc_name = "init.ota-block.rc" if ota_only else "init.root-adb.rc"
     if b"init.root-adb.rc" in original_init_rc or b"init.ota-block.rc" in original_init_rc:
         raise ValueError(f"system init.rc already imports {import_rc_name}")
@@ -845,7 +855,7 @@ class _RecoverySession:
                         info["error"] = f"missing {rel} in system_{slot}"
                         info["error_kind"] = "not_stock"
                         return info
-                    if fetch_bytes or (not ota_only and rel == "sbin/adbd"):
+                    if fetch_bytes or rel == "init.rc" or (not ota_only and rel == "sbin/adbd"):
                         data, digest = _read_verified(full, rel)
                         if data is None or digest is None:
                             return info
@@ -858,6 +868,11 @@ class _RecoverySession:
                             info["error_kind"] = "inspection_error"
                             return info
                         info["hashes"][rel] = sum_out[0]
+
+                if not _is_stock_fireos_init_rc(files["init.rc"]):
+                    info["error"] = f"system_{slot} init.rc is not Stock FireOS (missing 'import /init.aosp.rc' or custom OS)"
+                    info["error_kind"] = "not_stock"
+                    return info
 
                 ota_files: list[str] = []
                 for rel, svc_name in OTA_RC_SERVICE_MAP:
