@@ -854,5 +854,195 @@ class TestRootAdbBuilder(unittest.TestCase):
             self.assertIn("mtdtool: busy", str(ctx.exception))
             self.assertNotIn("SECRET_IDME_BYTES", str(ctx.exception))
 
+    def test_inspect_device_saves_unknown_stock_adbd_on_failure(self):
+        from unittest.mock import MagicMock, patch
+
+        def make_arm_elf(payload: bytes = b"ADBD_2019" * 16) -> bytes:
+            hdr = bytearray(52)
+            hdr[0:7] = b"\x7fELF\x01\x01\x01"
+            struct.pack_into("<HHIIIIIHHHHHH", hdr, 16, 3, 40, 1, 0, 52, 0, 0, 52, 32, 1, 0, 0, 0)
+            return bytes(hdr) + b"\x00" * 32 + payload
+
+        manifest = {"slot_entry_sha256": "0" * 64, "busybox_sha256": "0" * 64, "adbd_patches": []}
+        inventory = [{"index": 0, "name": "brhgptpl_0", "size": root_adb.BLOCK, "erase_size": root_adb.BLOCK}]
+        unknown_elf = make_arm_elf()
+        elf_sha = root_adb.sha(unknown_elf)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            # 1. Both slots share the same unknown Stock FireOS ARM ELF sbin/adbd -> saved once, scrubbed fingerprint.
+            sess = MagicMock(board="crumpet")
+            sess.identity.return_value = (inventory, "a" * 64)
+            sess.shell.return_value = "a"
+            sess.read_system_slot.side_effect = lambda sl, _m, **_kw: {
+                "slot": sl, "supported": False,
+                "fingerprint": "Amazon/crumpet/crumpet:6.0/NS6520/G091470502050A0H:user/amz-p",
+                "hashes": {"sbin/adbd": elf_sha}, "ota_files": [], "error_kind": "not_stock",
+                "error": f"Unsupported sbin/adbd binary (sha256={elf_sha})", "_unknown_adbd": unknown_elf,
+            }
+            with patch.object(root_adb, "load_assets", return_value=(manifest, b"", b"")), \
+                    patch.object(root_adb, "_RecoverySession", return_value=sess):
+                with self.assertRaises(ValueError) as ctx:
+                    root_adb.inspect_device("adb", "ser", unknown_adbd_dir=out_dir)
+            msg = str(ctx.exception)
+            saved = out_dir / f"unknown-adbd-crumpet-{elf_sha[:12]}.bin"
+            self.assertEqual(list(out_dir.iterdir()), [saved])
+            self.assertEqual(saved.read_bytes(), unknown_elf)
+            for token in (str(saved), "NS6520", "<REDACTED_DSN>", elf_sha, "echomt8167installer@gmail.com", "issues"):
+                self.assertIn(token, msg)
+            self.assertNotIn("G091470502050A0H", msg)
+            self.assertNotIn("no private/device data", msg)
+
+            # 1b. Re-running against an identical existing regular file reuses it cleanly; differing file is NOT overwritten.
+            saved_ok, errs_ok = root_adb._save_unknown_adbds(out_dir, "crumpet", {"a": {}, "b": {}}, {"a": unknown_elf})
+            self.assertEqual(len(saved_ok), 1)
+            self.assertEqual(errs_ok, [])
+            saved.write_bytes(b"DIFFERENT_EXISTING_CONTENT")
+            saved_bad, errs_bad = root_adb._save_unknown_adbds(out_dir, "crumpet", {"a": {}, "b": {}}, {"a": unknown_elf})
+            self.assertEqual(saved_bad, [])
+            self.assertEqual(len(errs_bad), 1)
+            self.assertEqual(saved.read_bytes(), b"DIFFERENT_EXISTING_CONTENT")
+            saved.unlink()
+            saved.mkdir()
+            saved_dir, errs_dir = root_adb._save_unknown_adbds(out_dir, "crumpet", {"a": {}, "b": {}}, {"a": unknown_elf})
+            self.assertEqual(saved_dir, [])
+            self.assertEqual(len(errs_dir), 1)
+            self.assertTrue(saved.is_dir())
+
+            # 2. Auto mode with another supported slot -> nothing saved and JSON-serializable.
+            out_dir2 = Path(td) / "supported"
+            other_elf = make_arm_elf(b"OTHER_2019" * 16)
+            sess.read_system_slot.side_effect = lambda sl, _m, **_kw: (
+                {"slot": "a", "supported": False, "fingerprint": "NS6520/1234N", "hashes": {}, "ota_files": [],
+                 "error_kind": "not_stock", "error": "Unsupported sbin/adbd", "_unknown_adbd": unknown_elf}
+                if sl == "a" else
+                {"slot": "b", "supported": True, "fingerprint": "NS6575/8349N", "hashes": {"init.rc": "1"},
+                 "ota_files": [], "adbd_profile": "fireos-ns6575-8349n"}
+            )
+            with patch.object(root_adb, "load_assets", return_value=(manifest, b"", b"")), \
+                    patch.object(root_adb, "_RecoverySession", return_value=sess):
+                res = root_adb.inspect_device("adb", "ser", unknown_adbd_dir=out_dir2)
+            self.assertEqual(res["target_slot"], "b")
+            json.dumps(res)
+            self.assertFalse(out_dir2.exists())
+
+            # 2b. Explicit --slot a when slot A is unknown saves ONLY slot A (even if slot B is supported or also unknown).
+            out_dir2b = Path(td) / "explicit"
+            sess.read_system_slot.side_effect = lambda sl, _m, **_kw: {
+                "slot": sl, "supported": False, "fingerprint": f"NS6520/{sl}", "hashes": {}, "ota_files": [],
+                "error_kind": "not_stock", "error": "Unsupported sbin/adbd",
+                "_unknown_adbd": unknown_elf if sl == "a" else other_elf,
+            }
+            with patch.object(root_adb, "load_assets", return_value=(manifest, b"", b"")), \
+                    patch.object(root_adb, "_RecoverySession", return_value=sess):
+                with self.assertRaises(ValueError):
+                    root_adb.inspect_device("adb", "ser", slot_choice="a", unknown_adbd_dir=out_dir2b)
+            self.assertEqual(list(out_dir2b.iterdir()), [out_dir2b / f"unknown-adbd-crumpet-{elf_sha[:12]}.bin"])
+
+            # 3. Non-ARM-ELF, malformed ELF, DSN, MAC (colon/compact), or pubkey payloads are refused.
+            out_dir3 = Path(td) / "bad"
+            bad_ver = bytearray(make_arm_elf())
+            struct.pack_into("<I", bad_ver, 20, 0)
+            bad_phoff = bytearray(52)
+            bad_phoff[0:7] = b"\x7fELF\x01\x01\x01"
+            struct.pack_into("<HHIIIIIHHHHHH", bad_phoff, 16, 3, 40, 1, 0, 0, 0, 0, 52, 32, 1, 0, 0, 0)
+            for label, payload in (
+                ("non-elf", b"NOT_AN_ELF"),
+                ("bare-magic", b"\x7fELF" + b"\x00" * 64),
+                ("bad-e-version", bytes(bad_ver)),
+                ("bad-e-phoff", bytes(bad_phoff)),
+                ("dsn", make_arm_elf(b"\x00G091470502050A0H\x00")),
+                ("mac", make_arm_elf(b"\x00aa:bb:cc:dd:ee:ff\x00")),
+                ("compact-mac", make_arm_elf(b"\x00wifi_mac=AABBCCDDEEFF\x00")),
+                ("pubkey", make_arm_elf(b"\x00ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ\x00")),
+            ):
+                got, errs = root_adb._save_unknown_adbds(out_dir3, "crumpet", {"a": {}, "b": {}}, {"a": payload})
+                self.assertEqual((label, got, errs), (label, [], []))
+            self.assertFalse(out_dir3.exists())
+
+            # 3b. Hard-link fallback cleans up partial destination file on write error.
+            out_dir3b = Path(td) / "fallback"
+            out_dir3b.mkdir()
+            dest3b = out_dir3b / f"unknown-adbd-crumpet-{elf_sha[:12]}.bin"
+            real_open = Path.open
+            def failing_dest_open(self_path, mode="r", *args, **kwargs):
+                fh = real_open(self_path, mode, *args, **kwargs)
+                if self_path == dest3b and "x" in mode:
+                    class _PartialFail:
+                        def __enter__(self): return self
+                        def __exit__(self, *a): fh.close()
+                        def write(self, b):
+                            fh.write(b[:10])
+                            raise OSError("disk full")
+                    return _PartialFail()
+                return fh
+            with patch.object(root_adb.os, "link", side_effect=OSError("no hardlinks")), \
+                    patch.object(Path, "open", failing_dest_open):
+                got_fb, errs_fb = root_adb._save_unknown_adbds(out_dir3b, "crumpet", {"a": {}, "b": {}}, {"a": unknown_elf})
+            self.assertEqual(got_fb, [])
+            self.assertEqual(len(errs_fb), 1)
+            self.assertEqual(list(out_dir3b.iterdir()), [])
+
+            # 4. Write failure surfaces secondary warning instead of failing silently.
+            out_dir4 = Path(td) / "perm"
+            with patch.object(root_adb, "load_assets", return_value=(manifest, b"", b"")), \
+                    patch.object(root_adb, "_RecoverySession", return_value=sess), \
+                    patch.object(root_adb, "_write_new_or_verify_existing", side_effect=PermissionError("denied")):
+                with self.assertRaises(ValueError) as ctx:
+                    root_adb.inspect_device("adb", "ser", slot_choice="a", unknown_adbd_dir=out_dir4)
+            self.assertIn("Warning: could not save unknown sbin/adbd", str(ctx.exception))
+
+            # 5. Known profile in manifest whose bytes fail patch_adbd() is NOT captured; truly unknown SHA IS captured.
+            real_sess = root_adb._RecoverySession("adb", "ser")
+            real_sess.board = "crumpet"
+            stock_init = b"import /init.aosp.rc\n"
+            broken_manifest = {
+                "adbd_patches": [{
+                    "name": "broken-known", "source_sha256": elf_sha,
+                    "offset": 0, "expected_hex": "deadbeef", "replacement_hex": "012000bf",
+                    "patched_sha256": "0" * 64,
+                }]
+            }
+            files_map = {
+                "sbin/adbd": unknown_elf,
+                "init.rc": stock_init,
+                "sepolicy": b"SEPOL",
+                "init.usb.rc": b"USB",
+                "init.mt8167.usb.rc": b"MTUSB",
+            }
+            def fake_shell(cmd: str) -> str:
+                if "readlink -f" in cmd:
+                    return "/dev/ubi1_0"
+                if "ubiblock1_0" in cmd:
+                    return "/dev/block/ubiblock1_0"
+                if "mount -t squashfs" in cmd or "umount " in cmd:
+                    return ""
+                if "ro\\.build\\.fingerprint" in cmd:
+                    return "ro.build.fingerprint=Amazon/crumpet/crumpet:6.0/NS6575/8349N:user/amz-p"
+                if "echo present;" in cmd:
+                    if any(f"/{rel}" in cmd for rel in files_map):
+                        return "present"
+                    return "missing"
+                if "sha256sum " in cmd:
+                    for rel, raw in files_map.items():
+                        if f"/{rel}" in cmd:
+                            return f"{root_adb.sha(raw)}  {rel}"
+                return ""
+            def fake_exec_out(cmd: str) -> bytes:
+                for rel, raw in files_map.items():
+                    if f"/{rel}" in cmd:
+                        return raw
+                return b""
+            with patch.object(real_sess, "shell", side_effect=fake_shell), \
+                    patch.object(real_sess, "exec_out", side_effect=fake_exec_out):
+                known_info = real_sess.read_system_slot("a", broken_manifest, fetch_bytes=False, capture_unknown_adbd=True)
+                unknown_info = real_sess.read_system_slot("a", {"adbd_patches": []}, fetch_bytes=False, capture_unknown_adbd=True)
+            self.assertFalse(known_info["supported"])
+            self.assertIn("do not match expected profile", known_info["error"])
+            self.assertNotIn("_unknown_adbd", known_info)
+            self.assertFalse(unknown_info["supported"])
+            self.assertIn("Unsupported sbin/adbd binary", unknown_info["error"])
+            self.assertEqual(unknown_info.get("_unknown_adbd"), unknown_elf)
+
 if __name__ == "__main__":
     unittest.main()

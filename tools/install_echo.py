@@ -891,7 +891,11 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                                 f"{fb_info.get('unsupported_reason')}.",
                                 flush=True,
                             )
-                            print("No data was written to the device. You can share device-report.txt (serial/MAC redacted).", flush=True)
+                            print(
+                                "No data was written to the device. You can share device-report.txt (serial/MAC redacted) by "
+                                f"{device_report.UNKNOWN_FIRMWARE_CONTACT}.",
+                                flush=True,
+                            )
                             return
                         detected_board = fb_info["board"]
                         detected_lk_build = lk_profiles.normalize_build(

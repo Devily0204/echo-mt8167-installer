@@ -284,7 +284,7 @@ if library_path is not None:
             }
             Write-Host "Fastboot diagnostics saved to: $(Join-Path $script:mode0BackupDir 'device-report.txt')" -ForegroundColor Green
             Write-Host "Full NAND backup was skipped because RAM recovery does not yet support this device/LK build: $($fbInfo.unsupported_reason)." -ForegroundColor Yellow
-            Write-Host 'No data was written to the device. You can share device-report.txt (serial/MAC redacted).'
+            Write-Host 'No data was written to the device. You can share device-report.txt (serial/MAC redacted) by opening an issue at https://github.com/Devily0204/echo-mt8167-installer/issues or emailing echomt8167installer@gmail.com.'
             $script:fastbootOnlyDone = $true
             return
         }

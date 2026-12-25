@@ -9,8 +9,10 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +20,14 @@ from typing import Any, Dict, Optional, Tuple
 
 from backup_device import capture, copy_partition, partitions, storage_mounts
 import build_echo_fastboot as boot_util
+from device_report import (
+    BIN_COMPACT_MAC_RE,
+    BIN_DSN_RE,
+    BIN_MAC_RE,
+    BIN_PUBKEY_LEAK_RE,
+    UNKNOWN_FIRMWARE_CONTACT,
+    scrub_text,
+)
 import finish_install
 import install_bootchain
 from install_transaction import RecoveryCommandError
@@ -782,6 +792,7 @@ class _RecoverySession:
         manifest: Dict[str, Any],
         fetch_bytes: bool = False,
         ota_only: bool = False,
+        capture_unknown_adbd: bool = False,
     ) -> Dict[str, Any]:
         mnt = f"/tmp/crumpet-rootadb-sys-{slot}"
         info: Dict[str, Any] = {
@@ -904,6 +915,10 @@ class _RecoverySession:
                     except ValueError as err:
                         info["error"] = str(err)
                         info["error_kind"] = "not_stock"
+                        if capture_unknown_adbd and "sbin/adbd" in files:
+                            known_hashes = {spec.get("source_sha256") for spec in manifest.get("adbd_patches", [])}
+                            if info["hashes"].get("sbin/adbd") not in known_hashes:
+                                info["_unknown_adbd"] = files["sbin/adbd"]
                         return info
                     info["adbd_profile"] = adbd_profile
                 info["supported"] = True
@@ -936,6 +951,128 @@ def _check_doebrite_boot_header(sess: _RecoverySession, inventory: list[dict], s
             )
 
 
+def _is_valid_arm_elf_adbd(data: bytes) -> bool:
+    """Validate minimal 32-bit little-endian ARM ELF executable/PIE structure and size."""
+    if not (52 <= len(data) <= 2 * 1024 * 1024) or data[:7] != b"\x7fELF\x01\x01\x01":
+        return False
+    e_type, e_machine, e_version = struct.unpack_from("<HHI", data, 16)
+    e_phoff = struct.unpack_from("<I", data, 28)[0]
+    e_ehsize, e_phentsize, e_phnum = struct.unpack_from("<HHH", data, 40)
+    return (
+        e_type in (2, 3)
+        and e_machine == 40
+        and e_version == 1
+        and e_ehsize == 52
+        and e_phoff >= e_ehsize
+        and e_phnum > 0
+        and e_phentsize >= 32
+        and e_phoff + e_phnum * e_phentsize <= len(data)
+    )
+
+
+def _write_new_or_verify_existing(dest: Path, data: bytes, digest: str) -> None:
+    """Atomically create dest without overwriting or following symlinks; reuse only an identical regular file."""
+    def _verify_existing() -> None:
+        st = os.lstat(dest)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"refusing to overwrite non-regular path {dest.name}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(dest, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size != len(data):
+                raise OSError(f"refusing to overwrite differing file {dest.name}")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                if sha(fh.read()) != digest:
+                    raise OSError(f"refusing to overwrite differing file {dest.name}")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    try:
+        os.lstat(dest)
+    except FileNotFoundError:
+        pass
+    else:
+        _verify_existing()
+        return
+
+    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
+    tmp_created = False
+    try:
+        with tmp.open("xb") as fh:
+            tmp_created = True
+            fh.write(data)
+        try:
+            os.link(tmp, dest)
+        except FileExistsError:
+            _verify_existing()
+        except OSError:
+            # Fallback for filesystems without hard links (e.g. FAT32); O_EXCL still refuses overwrite.
+            try:
+                os.lstat(dest)
+            except FileNotFoundError:
+                try:
+                    fh = dest.open("xb")
+                except FileExistsError:
+                    _verify_existing()
+                else:
+                    try:
+                        with fh:
+                            fh.write(data)
+                    except BaseException:
+                        try:
+                            dest.unlink()
+                        except OSError:
+                            pass
+                        raise
+            else:
+                _verify_existing()
+    finally:
+        if tmp_created:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _save_unknown_adbds(
+    out_dir: Path,
+    board: str,
+    slots: Dict[str, Dict[str, Any]],
+    blobs: Dict[str, bytes],
+) -> Tuple[list[Tuple[Path, Optional[str], str]], list[str]]:
+    """Save unrecognized Stock FireOS ARM ELF sbin/adbd binaries (deduplicated by SHA-256) for support."""
+    saved: list[Tuple[Path, Optional[str], str]] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    for slot in ("a", "b"):
+        data = blobs.get(slot)
+        if (
+            not data
+            or not _is_valid_arm_elf_adbd(data)
+            or BIN_DSN_RE.search(data)
+            or BIN_MAC_RE.search(data)
+            or BIN_COMPACT_MAC_RE.search(data)
+            or BIN_PUBKEY_LEAK_RE.search(data)
+        ):
+            continue
+        digest = sha(data)
+        if digest in seen:
+            continue
+        seen.add(digest)
+        dest = out_dir / f"unknown-adbd-{board or 'echo'}-{digest[:12]}.bin"
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            _write_new_or_verify_existing(dest, data, digest)
+        except OSError as err:
+            errors.append(f"{dest.name}: {err}")
+            continue
+        saved.append((dest, slots[slot].get("fingerprint"), digest))
+    return saved, errors
+
+
 def inspect_device(
     adb_path: str,
     serial: str,
@@ -944,6 +1081,7 @@ def inspect_device(
     *,
     ota_only: bool = False,
     soft_status: bool = False,
+    unknown_adbd_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     manifest, _, _ = load_assets(assets_dir)
     sess = _RecoverySession(adb_path, serial)
@@ -975,8 +1113,11 @@ def inspect_device(
     active = sess.shell("/sbin/crumpet-active-slot.sh")
     if active not in ("a", "b"):
         raise ValueError(f"Invalid active slot: {active!r}")
-    read_kwargs = {"ota_only": True} if ota_only else {}
+    read_kwargs: Dict[str, Any] = {"ota_only": True} if ota_only else {}
+    if unknown_adbd_dir is not None and not ota_only:
+        read_kwargs["capture_unknown_adbd"] = True
     slots = {s: sess.read_system_slot(s, manifest, fetch_bytes=False, **read_kwargs) for s in ("a", "b")}
+    unknown_adbds = {s: raw for s in ("a", "b") if (raw := slots[s].pop("_unknown_adbd", None))}
     inspect_errors = [
         f"slot {s.upper()}: {slots[s].get('error')}"
         for s in ("a", "b")
@@ -995,6 +1136,29 @@ def inspect_device(
                 "slots": slots,
                 "message": str(err),
             }
+        if unknown_adbd_dir is not None and unknown_adbds:
+            save_slots = (
+                (slot_choice,) if slot_choice in ("a", "b")
+                else (active,) if slot_choice == "active"
+                else (("b" if active == "a" else "a"),) if slot_choice == "inactive"
+                else ("a", "b")
+            )
+            target_blobs = {s: unknown_adbds[s] for s in save_slots if s in unknown_adbds}
+            saved, save_errors = _save_unknown_adbds(unknown_adbd_dir, sess.board, slots, target_blobs)
+            notes: list[str] = []
+            if saved:
+                lines = "\n".join(
+                    f"  - {p} (build: {scrub_text(fp) if fp else 'unknown'}, sha256={dig})"
+                    for p, fp, dig in saved
+                )
+                notes.append(
+                    f"Saved unrecognized Stock FireOS sbin/adbd binary:\n{lines}\n"
+                    f"Please consider {UNKNOWN_FIRMWARE_CONTACT} to share this file so we can add support."
+                )
+            if save_errors:
+                notes.append("Warning: could not save unknown sbin/adbd (" + "; ".join(save_errors) + ").")
+            if notes:
+                raise ValueError(f"{err}\n" + "\n".join(notes)) from None
         raise
     if sess.board == "doebrite":
         try:
@@ -1528,6 +1692,7 @@ def main() -> None:
     parser.add_argument("--no-poweroff", action="store_true", help="skip unmount/poweroff after writing")
     parser.add_argument("--check-assets", action="store_true", help="validate bundled Root-ADB/OTA-blocker assets (and optional --adb-public-key) offline")
     parser.add_argument("--inspect-json", action="store_true", help="inspect connected recovery slots and print JSON summary")
+    parser.add_argument("--unknown-adbd-dir", type=Path, help="directory to save generic unknown Stock FireOS sbin/adbd files during --inspect-json")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args()
@@ -1545,14 +1710,18 @@ def main() -> None:
         return
 
     if args.inspect_json:
-        info = inspect_device(
-            args.adb,
-            args.serial,
-            args.slot,
-            ASSETS_DIR,
-            ota_only=bool(args.ota_block_only),
-            soft_status=bool(args.ota_block_only),
-        )
+        try:
+            info = inspect_device(
+                args.adb,
+                args.serial,
+                args.slot,
+                ASSETS_DIR,
+                ota_only=bool(args.ota_block_only),
+                soft_status=bool(args.ota_block_only),
+                unknown_adbd_dir=None if args.ota_block_only else (args.unknown_adbd_dir or ROOT / "private-backups"),
+            )
+        except ValueError as err:
+            sys.exit(str(err))
         print(json.dumps(info, indent=2))
         return
 

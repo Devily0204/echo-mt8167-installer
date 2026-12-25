@@ -94,6 +94,8 @@ MAC_RE = re.compile(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b")
 COMPACT_MAC_RE = re.compile(r"(?i)\b((?:bt_?|wifi_?|wlan_?|eth_?)?mac(?:_addr)?\s*[:=]\s*)([0-9a-f]{12})\b")
 DSN_RE = re.compile(r"\bG0[0-9A-Z]{14}\b")
 BIN_DSN_RE = re.compile(rb"(?<![0-9A-Za-z])G0[0-9A-Z]{14}(?![0-9A-Za-z])")
+BIN_MAC_RE = re.compile(rb"(?i)(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])")
+BIN_COMPACT_MAC_RE = re.compile(rb"(?i)(?<![0-9a-z_])(?:bt_?|wifi_?|wlan_?|eth_?)?mac(?:_addr)?\s*[:=]\s*[0-9a-f]{12}(?![0-9a-f])")
 PUBKEY_LEAK_RE = re.compile(r"(?:ssh-rsa\s+[A-Za-z0-9+/=]{20,}|QAAA[A-Za-z0-9+/=]{20,})")
 BIN_PUBKEY_LEAK_RE = re.compile(rb"(?:ssh-rsa\s+[A-Za-z0-9+/=]{20,}|QAAA[A-Za-z0-9+/=]{20,})")
 INITRD_RE = re.compile(r"\binitrd=(0x[0-9a-fA-F]+|\d+),(0x[0-9a-fA-F]+|\d+)\b")
@@ -1100,12 +1102,17 @@ def _check_firmware_support(output_dir: Path, board: str, active_slot: Optional[
     return findings
 
 
+UNKNOWN_FIRMWARE_CONTACT = (
+    "opening an issue at https://github.com/Devily0204/echo-mt8167-installer/issues "
+    "or emailing echomt8167installer@gmail.com"
+)
+
+
 def _unknown_firmware_guidance(report: Dict[str, Any]) -> str:
-    issue = "opening an issue at https://github.com/Devily0204/echo-mt8167-installer/issues to let us know how we can reach out to you"
     bkp = report.get("backup") or {}
     if bkp.get("backup_type") == "privacy" and bkp.get("state") == "complete":
-        return f"Please consider {issue} (this privacy backup is already sanitized)."
-    return f"Please consider creating a sanitized privacy backup (Mode 0) and {issue}."
+        return f"Please consider {UNKNOWN_FIRMWARE_CONTACT} (this privacy backup is already sanitized)."
+    return f"Please consider creating a sanitized privacy backup (Mode 0) and {UNKNOWN_FIRMWARE_CONTACT}."
 
 
 def build_report(

@@ -932,6 +932,7 @@ class DeviceReportTests(unittest.TestCase):
                         self.assertEqual([f["component"] for f in report["unknown_firmware"]], expected)
                         for text in (stdout.getvalue(), (out / "device-report.txt").read_text(encoding="utf-8")):
                             self.assertEqual(hint in text, bool(expected))
+                            self.assertEqual("echomt8167installer@gmail.com" in text, bool(expected))
                             self.assertEqual("df24712-20210312_072713" in text, name == "unknown")
 
     def test_stock_idme_defaults_and_echomuse_captures(self):
