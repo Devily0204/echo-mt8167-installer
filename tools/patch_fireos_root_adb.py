@@ -20,6 +20,7 @@ from backup_device import capture, copy_partition, partitions, storage_mounts
 import build_echo_fastboot as boot_util
 import finish_install
 import install_bootchain
+from install_transaction import RecoveryCommandError
 import sepolicy_patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -736,10 +737,16 @@ class _RecoverySession:
         self.board = None
 
     def shell(self, cmd: str) -> str:
-        return capture(self.adb, "shell", "-T", cmd).decode("utf-8", "replace").strip()
+        try:
+            return capture(self.adb, "shell", "-T", cmd).decode("utf-8", "replace").strip()
+        except subprocess.CalledProcessError as err:
+            raise RecoveryCommandError(err.returncode, err.cmd, output=err.stdout, stderr=err.stderr) from None
 
     def exec_out(self, cmd: str) -> bytes:
-        return capture(self.adb, "exec-out", cmd)
+        try:
+            return capture(self.adb, "exec-out", cmd)
+        except subprocess.CalledProcessError as err:
+            raise RecoveryCommandError(err.returncode, err.cmd, stderr=err.stderr) from None
 
     def require_recovery(self) -> None:
         device = self.shell("getprop ro.product.device")

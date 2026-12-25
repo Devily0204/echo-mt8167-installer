@@ -797,5 +797,21 @@ class TestRootAdbBuilder(unittest.TestCase):
         self.assertEqual(info_io["error_kind"], "inspection_error")
         self.assertIn("could not probe", info_io["error"])
 
+    def test_recovery_session_surfaces_stderr_on_command_error(self):
+        from unittest.mock import patch
+
+        sess = root_adb._RecoverySession("adb", "ser")
+        err = root_adb.subprocess.CalledProcessError(
+            1, ["adb", "shell", "-T", "/sbin/crumpet-active-slot.sh"],
+            output=b"SECRET_IDME_BYTES", stderr=b"mtdtool: busy",
+        )
+        with patch.object(root_adb, "capture", side_effect=err):
+            with self.assertRaisesRegex(root_adb.subprocess.CalledProcessError, "mtdtool: busy"):
+                sess.shell("/sbin/crumpet-active-slot.sh")
+            with self.assertRaises(root_adb.subprocess.CalledProcessError) as ctx:
+                sess.exec_out("cat /dev/mtd/mtd1")
+            self.assertIn("mtdtool: busy", str(ctx.exception))
+            self.assertNotIn("SECRET_IDME_BYTES", str(ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()
