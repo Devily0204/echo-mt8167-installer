@@ -948,6 +948,51 @@ class DeviceReportTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertNotIn(b"PRIVATE_", clean)
 
+    def test_probe_recovery_scrubs_ubi_and_verifies_diag_mount_cleanup(self):
+        secret = "SECRETVAL99"
+        dsn = "G091470502050ABC"
+
+        def make_capture(mounts_out, *, probe_timeout=False):
+            seen = []
+            def fake_capture(_adb, *parts, timeout=30):
+                cmd = " ".join(parts)
+                seen.append(cmd)
+                if "ro.product.device" in cmd:
+                    return b"crumpet\n"
+                if "ro.echo.readonly" in cmd:
+                    return b"0\n"
+                if "/sys/class/ubi" in cmd:
+                    return f"ubi1_0: name=vol-{dsn}-{secret} type=dynamic data_bytes=1024\n".encode()
+                if "mktemp -d /tmp/diag-sys" in cmd:
+                    return None if probe_timeout else b"ro.build.fingerprint=NS6575/8349N\n"
+                if "for mp in /tmp/diag-sys.*" in cmd:
+                    return b""
+                if "cat /proc/mounts" in cmd:
+                    return mounts_out
+                return b""
+            return fake_capture, seen
+
+        # 1. Clean unmount + UBI secret/DSN scrubbing
+        cap_ok, seen_ok = make_capture(b"tmpfs /tmp tmpfs rw 0 0\n")
+        with patch.object(dr, "_adb_capture", side_effect=cap_ok):
+            info, _, _ = dr.probe_recovery_readonly("adb", "ser", {secret})
+        self.assertEqual(info["ubi_volumes"], ["ubi1_0: name=vol-<REDACTED_DSN>-<REDACTED> type=dynamic data_bytes=1024"])
+        self.assertTrue(any("for mp in /tmp/diag-sys.*" in c for c in seen_ok))
+
+        # 2. Timeout during slot probe + leftover mount in /proc/mounts -> fails closed
+        cap_stuck, seen_stuck = make_capture(b"/dev/block/ubiblock1_0 /tmp/diag-sys.abc123 squashfs ro 0 0\n", probe_timeout=True)
+        with patch.object(dr, "_adb_capture", side_effect=cap_stuck):
+            with self.assertRaisesRegex(RuntimeError, "remained mounted"):
+                dr.probe_recovery_readonly("adb", "ser", set())
+        self.assertTrue(any("for mp in /tmp/diag-sys.*" in c for c in seen_stuck))
+
+        # 3. Unreadable, empty, or malformed /proc/mounts after slot probe -> fails closed
+        for bad_mounts in (None, b"", b"   \n", b"cat: /proc/mounts: Input/output error\n"):
+            cap_bad, _ = make_capture(bad_mounts)
+            with patch.object(dr, "_adb_capture", side_effect=cap_bad):
+                with self.assertRaisesRegex(RuntimeError, "/proc/mounts cleanup"):
+                    dr.probe_recovery_readonly("adb", "ser", set())
+
 
 if __name__ == "__main__":
     unittest.main()

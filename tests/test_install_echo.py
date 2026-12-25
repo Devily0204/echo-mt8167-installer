@@ -459,6 +459,62 @@ class TestInstallCrumpetWizard(unittest.TestCase):
             self.assertEqual(linked, [(target.resolve(), dylib)])
             self.assertFalse(target.exists())
 
+    def test_run_device_backup_runs_backup_and_device_report_for_all_modes(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "full"
+            out_dir.mkdir()
+            calls = []
+
+            def fake_run(cmd, **kw):
+                calls.append((cmd, kw))
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(wizard.subprocess, "run", side_effect=fake_run):
+                # Mode 1/2/3 pre-install full backup (readonly=False, no fastboot_diag)
+                wizard.run_device_backup("/py", Path("/b"), "/adb", "SER", out_dir)
+                # Mode 0 privacy backup (readonly=True, privacy=True, fastboot via stdin)
+                wizard.run_device_backup(
+                    "/py", Path("/b"), "/adb", "SER", out_dir,
+                    fastboot_diag={"fastboot": {"product": "CRUMPET"}}, readonly=True, privacy=True,
+                )
+            self.assertEqual(len(calls), 4)
+            # Full backup invokes backup_device.py (without --readonly/--privacy) then device_report.py
+            self.assertIn("backup_device.py", str(calls[0][0][1]))
+            self.assertNotIn("--readonly", calls[0][0])
+            self.assertNotIn("--privacy", calls[0][0])
+            self.assertIn("device_report.py", str(calls[1][0][1]))
+            self.assertNotIn("--privacy", calls[1][0])
+            self.assertNotIn("--fastboot-stdin", calls[1][0])
+            # Mode 0 privacy invokes backup_device.py (--readonly --privacy) then device_report.py (--privacy --fastboot-stdin)
+            self.assertIn("--readonly", calls[2][0])
+            self.assertIn("--privacy", calls[2][0])
+            self.assertIn("--privacy", calls[3][0])
+            self.assertIn("--fastboot-stdin", calls[3][0])
+            self.assertIn("CRUMPET", calls[3][1]["input"])
+            self.assertFalse((out_dir / "fastboot-getvar-raw.json").exists())
+
+            # Mode 0 full backup (non-private) writes fastboot-getvar-raw.json and passes --fastboot-json
+            calls.clear()
+            with patch.object(wizard.subprocess, "run", side_effect=fake_run):
+                wizard.run_device_backup(
+                    "/py", Path("/b"), "/adb", "SER", out_dir,
+                    fastboot_diag={"fastboot": {"product": "CRUMPET"}}, readonly=True, privacy=False,
+                )
+            self.assertTrue((out_dir / "fastboot-getvar-raw.json").is_file())
+            self.assertIn("--fastboot-json", calls[1][0])
+
+            # Backup or report failure raises RuntimeError instead of continuing silently
+            with patch.object(wizard.subprocess, "run", return_value=SimpleNamespace(returncode=1)):
+                with self.assertRaisesRegex(RuntimeError, "full partition backup failed"):
+                    wizard.run_device_backup("/py", Path("/b"), "/adb", "SER", out_dir)
+            with patch.object(
+                wizard.subprocess, "run",
+                side_effect=[SimpleNamespace(returncode=0), SimpleNamespace(returncode=1)],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "device-report.txt"):
+                    wizard.run_device_backup("/py", Path("/b"), "/adb", "SER", out_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

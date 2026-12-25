@@ -1297,6 +1297,7 @@ class BootchainProfileTests(unittest.TestCase):
     def test_adbd_manifest_contains_older_crumpet_profiles(self):
         manifest = json.loads((ROOT / "assets/root-adb/manifest.json").read_text())
         by_sha = {item["source_sha256"]: item for item in manifest["adbd_patches"]}
+        self.assertEqual(len(by_sha), len(manifest["adbd_patches"]))
         for source_sha, (name, expected_hex, patched_sha) in {
             "62cb132d943c8e84839821daa295bdde35dec2684656004becda8ad7a34c048c": (
                 "fireos-crumpet-ns6548-3252n", "19f0d5fa",

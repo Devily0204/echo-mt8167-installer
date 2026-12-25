@@ -505,6 +505,55 @@ def detect_fastboot_board(python_path: str, args: argparse.Namespace, bundle: Pa
     return detect_fastboot_target(python_path, args, bundle)[0]
 
 
+def run_device_backup(
+    python_path: str,
+    bundle: Path,
+    adb_path: str,
+    serial: str,
+    output_dir: Path,
+    fastboot_diag: Optional[Dict] = None,
+    *,
+    readonly: bool = False,
+    privacy: bool = False,
+) -> None:
+    """Run backup_device.py and generate device-report.txt in output_dir."""
+    backup_cmd = [
+        python_path, str(bundle / "tools/backup_device.py"),
+        "--adb", adb_path, "--serial", serial, "--output", str(output_dir),
+    ]
+    if readonly:
+        backup_cmd.append("--readonly")
+    if privacy:
+        backup_cmd.append("--privacy")
+        print(f"Creating sanitized privacy backup (NOT restorable; persist/userdata excluded) in: {output_dir}", flush=True)
+    else:
+        print(f"Backing up all visible NAND partitions to the PC: {output_dir}", flush=True)
+    if subprocess.run(backup_cmd).returncode != 0:
+        raise RuntimeError(
+            "Backup failed. Check manifest.json in the backup directory."
+            if readonly
+            else "The full partition backup failed. Installation stopped. Check manifest.json in the backup directory."
+        )
+    report_cmd = [
+        python_path, str(bundle / "tools/device_report.py"),
+        "--output", str(output_dir),
+        "--adb", adb_path, "--serial", serial,
+    ]
+    if privacy:
+        report_cmd.append("--privacy")
+    stdin_payload = None
+    if fastboot_diag is not None:
+        if privacy:
+            report_cmd.append("--fastboot-stdin")
+            stdin_payload = json.dumps(fastboot_diag)
+        else:
+            fb_file = output_dir / "fastboot-getvar-raw.json"
+            fb_file.write_text(json.dumps(fastboot_diag, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            report_cmd += ["--fastboot-json", str(fb_file)]
+    if subprocess.run(report_cmd, input=stdin_payload, text=True).returncode != 0:
+        raise RuntimeError("Could not generate device-report.txt.")
+
+
 def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: str = "crumpet", bundle: Path = BUNDLE, *, readonly: bool = False, lk_build: Optional[str] = None) -> Path:
     """Return path to a ready Fastboot RAM recovery bundle, assembling it on demand from
     assets/recovery/crumpet-initramfs.cpio.gz + Amazon OTA zImage-dtb when not prebuilt."""
@@ -945,38 +994,10 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                     "Power-cycle into Fastboot and let Mode 0 start read-only RAM recovery."
                 )
             step = "Backup and diagnostics"
-            backup_cmd = [
-                python_path, str(bundle / "tools/backup_device.py"),
-                "--adb", adb_path, "--serial", serial, "--output", str(mode0_backup_dir), "--readonly",
-            ]
-            if args.privacy_backup:
-                backup_cmd.append("--privacy")
-                print(f"Creating sanitized privacy backup (NOT restorable; persist/userdata excluded) in: {mode0_backup_dir}", flush=True)
-            else:
-                print(f"Backing up all visible NAND partitions to the PC: {mode0_backup_dir}", flush=True)
-            rc = subprocess.run(backup_cmd).returncode
-            if rc != 0:
-                raise RuntimeError("Backup failed. Check manifest.json in the backup directory.")
-            step = "Device diagnostics report"
-            report_cmd = [
-                python_path, str(bundle / "tools/device_report.py"),
-                "--output", str(mode0_backup_dir),
-                "--adb", adb_path, "--serial", serial,
-            ]
-            if args.privacy_backup:
-                report_cmd.append("--privacy")
-            stdin_payload = None
-            if fastboot_diag is not None:
-                if args.privacy_backup:
-                    report_cmd.append("--fastboot-stdin")
-                    stdin_payload = json.dumps(fastboot_diag)
-                else:
-                    fb_file = mode0_backup_dir / "fastboot-getvar-raw.json"
-                    fb_file.write_text(json.dumps(fastboot_diag, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                    report_cmd += ["--fastboot-json", str(fb_file)]
-            rc = subprocess.run(report_cmd, input=stdin_payload, text=True).returncode
-            if rc != 0:
-                raise RuntimeError("Could not generate device-report.txt.")
+            run_device_backup(
+                python_path, bundle, adb_path, serial, mode0_backup_dir,
+                fastboot_diag=fastboot_diag, readonly=True, privacy=args.privacy_backup,
+            )
             step = "Finish and poweroff"
             rc = subprocess.run([
                 python_path, str(bundle / "tools/finish_install.py"),
@@ -1166,13 +1187,11 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
 
         if full_backup_path:
             step = "Full partition backup"
-            print(f"Backing up all visible NAND partitions to the PC: {full_backup_path}", flush=True)
-            rc = subprocess.run([
-                python_path, str(bundle / "tools/backup_device.py"),
-                "--adb", adb_path, "--serial", serial, "--output", str(full_backup_path),
-            ]).returncode
-            if rc != 0:
-                raise RuntimeError("The full partition backup failed. Installation stopped. Check manifest.json in the backup directory.")
+            run_device_backup(
+                python_path, bundle, adb_path, serial, full_backup_path,
+                fastboot_diag=fastboot_diag, readonly=False, privacy=False,
+            )
+            print(f"Shareable diagnostics report (serial/MAC redacted): {full_backup_path / 'device-report.txt'}", flush=True)
 
         step = "Prepare boot patch"
         if board == "crumpet":
