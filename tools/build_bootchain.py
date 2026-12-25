@@ -394,7 +394,7 @@ def main():
         if lk_profile is None:
             raise ValueError("--lk-image is not a qualified full-partition Crumpet LK image")
         lk_body_size = lk_profile.body_size
-    elif stock_profile["name"] in ("ns6548", "ns6555"):
+    elif stock_profile["name"] in ("ns6548", "ns6555", "crumpet_20190926", "crumpet_20230607"):
         raise ValueError(
             f"profile {stock_profile['name']!r} requires --lk-image (and --lk-offset if lk_b) "
             "so button Fastboot pins the exact LK body size"

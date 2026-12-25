@@ -284,7 +284,7 @@ if library_path is not None:
             }
             Write-Host "Fastboot diagnostics saved to: $(Join-Path $script:mode0BackupDir 'device-report.txt')" -ForegroundColor Green
             Write-Host "Full NAND backup was skipped because RAM recovery does not yet support this device/LK build: $($fbInfo.unsupported_reason)." -ForegroundColor Yellow
-            Write-Host 'No data was written to the device. You can share device-report.txt (serial/MAC redacted).'
+            Write-Host 'No data was written to the device. You can share device-report.txt (serial/MAC redacted) by opening an issue at https://github.com/Devily0204/echo-mt8167-installer/issues or emailing echomt8167installer@gmail.com.'
             $script:fastbootOnlyDone = $true
             return
         }
@@ -530,14 +530,48 @@ function Confirm-BlockAmazonOta([bool]$Mode2) {
 }
 
 function Backup-Device {
+    param(
+        [Parameter(Mandatory = $true)][string]$OutputDir,
+        [switch]$ReadOnly,
+        [switch]$Privacy
+    )
     $backupArgs = $pythonArgs + @(
         (Join-Path $bundle 'tools/backup_device.py'),
-        '--adb', $adbPath, '--serial', $serial, '--output', $fullBackupPath
+        '--adb', $adbPath, '--serial', $serial, '--output', $OutputDir
     )
-    Write-Host "Backing up all visible NAND partitions to the PC: $fullBackupPath"
+    if ($ReadOnly) { $backupArgs += '--readonly' }
+    if ($Privacy) {
+        $backupArgs += '--privacy'
+        Write-Host "Creating sanitized privacy backup (NOT restorable; persist/userdata excluded) in: $OutputDir"
+    } else {
+        Write-Host "Backing up all visible NAND partitions to the PC: $OutputDir"
+    }
     & $pythonPath @backupArgs
     if ($LASTEXITCODE -ne 0) {
+        if ($ReadOnly) {
+            throw 'Backup failed. Check manifest.json in the backup directory.'
+        }
         throw 'The full partition backup failed. Installation stopped. Check the message and manifest.json in the backup directory.'
+    }
+    $reportArgs = $pythonArgs + @(
+        (Join-Path $bundle 'tools/device_report.py'),
+        '--output', $OutputDir,
+        '--adb', $adbPath, '--serial', $serial
+    )
+    if ($Privacy) { $reportArgs += '--privacy' }
+    if ($script:fastbootDiagRaw) {
+        if ($Privacy) {
+            $script:fastbootDiagRaw | & $pythonPath @($reportArgs + @('--fastboot-stdin'))
+        } else {
+            $fbFile = Join-Path $OutputDir 'fastboot-getvar-raw.json'
+            [IO.File]::WriteAllText($fbFile, $script:fastbootDiagRaw + "`n", [Text.UTF8Encoding]::new($false))
+            & $pythonPath @($reportArgs + @('--fastboot-json', $fbFile))
+        }
+    } else {
+        & $pythonPath @reportArgs
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not generate device-report.txt.'
     }
 }
 
@@ -775,41 +809,7 @@ try {
             throw 'Mode 0 requires read-only RAM recovery (ro.echo.readonly=1) to guarantee zero NAND writes. Power-cycle into Fastboot and let Mode 0 start read-only RAM recovery.'
         }
         $step = 'Backup and diagnostics'
-        $backupArgs = $pythonArgs + @(
-            (Join-Path $bundle 'tools/backup_device.py'),
-            '--adb', $adbPath, '--serial', $serial, '--output', $script:mode0BackupDir, '--readonly'
-        )
-        if ($PrivacyBackup) {
-            $backupArgs += '--privacy'
-            Write-Host "Creating sanitized privacy backup (NOT restorable; persist/userdata excluded) in: $($script:mode0BackupDir)"
-        } else {
-            Write-Host "Backing up all visible NAND partitions to the PC: $($script:mode0BackupDir)"
-        }
-        & $pythonPath @backupArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw 'Backup failed. Check manifest.json in the backup directory.'
-        }
-        $step = 'Device diagnostics report'
-        $reportArgs = $pythonArgs + @(
-            (Join-Path $bundle 'tools/device_report.py'),
-            '--output', $script:mode0BackupDir,
-            '--adb', $adbPath, '--serial', $serial
-        )
-        if ($PrivacyBackup) { $reportArgs += '--privacy' }
-        if ($script:fastbootDiagRaw) {
-            if ($PrivacyBackup) {
-                $script:fastbootDiagRaw | & $pythonPath @($reportArgs + @('--fastboot-stdin'))
-            } else {
-                $fbFile = Join-Path $script:mode0BackupDir 'fastboot-getvar-raw.json'
-                [IO.File]::WriteAllText($fbFile, $script:fastbootDiagRaw + "`n", [Text.UTF8Encoding]::new($false))
-                & $pythonPath @($reportArgs + @('--fastboot-json', $fbFile))
-            }
-        } else {
-            & $pythonPath @reportArgs
-        }
-        if ($LASTEXITCODE -ne 0) {
-            throw 'Could not generate device-report.txt.'
-        }
+        Backup-Device -OutputDir $script:mode0BackupDir -ReadOnly -Privacy:$PrivacyBackup
         $step = 'Finish and poweroff'
         $finishArgs = $pythonArgs + @(
             (Join-Path $bundle 'tools/finish_install.py'),
@@ -964,7 +964,8 @@ try {
     if ((Invoke-Checked $adbPath ($recovery + @('/sbin/crumpet-active-slot.sh')) 'Could not read the active slot again') -ne $active) { throw 'The active slot has changed since the preview.' }
     if ($fullBackupPath) {
         $step = 'Full partition backup'
-        Backup-Device
+        Backup-Device -OutputDir $fullBackupPath
+        Write-Host "Shareable diagnostics report (serial/MAC redacted): $(Join-Path $fullBackupPath 'device-report.txt')" -ForegroundColor Green
     }
     $step = 'Prepare boot patch'
     $donorCachePath = $null

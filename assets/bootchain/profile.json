@@ -181,6 +181,51 @@
       "tee2_tee_offset": 59392,
       "tee2_tee_size": 2305024,
       "tee2_tee_sha256": "ea101a805cd0a47e2c1519e46f09cae74a49a4a39a9b2f16b2f41ac65bbeb6ac"
+    },
+    {
+      "name": "crumpet_20230607",
+      "description": "Fire OS Crumpet (20230607_214020 preloader + ns6555-ns6565 TEE1/TEE2)",
+      "boot0_gfh_end": 182560,
+      "boot0_tail_sha256": "f0054e59815f6bb47338875f9de719db1aa6d3bb2c6cf9ac6b493a2f155a2bf6",
+      "boot0_after_donor_sha256": "efd264f4157ed4043a37d8728ff5e9eca2b191d043db1389567bced109656f12",
+      "oem_code_sha256": "07b23fb3641684a56310fab5aff989a076b202e42d78fa1397533c73e7910d85",
+      "tee1_blocks_sha256": {
+        "0": "c447047cf717217dfb6d0025c428bf46218553f02ece95121dc477c248522ab6",
+        "1": "b6b5ef9f6ac25897768cb8f64f64d93edf770b5b2d492a37fe014b3e1e720b05",
+        "2": "9df2d2d8a1ee0f168bb3ea8f08f745c36d540291caffed56de0933bf7bc099f8",
+        "3": "fcddfd41c57d4b1721901746c34be0ca4368cc4d9604a53f2a507175f75777c0",
+        "4": "a74ee3fbbf335a4956f3ac3319c70db6e9232f24372f8a6d8fde747d604e0f8e",
+        "11": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b"
+      },
+      "tee2_atf_offset": 0,
+      "tee2_atf_size": 58880,
+      "tee2_atf_sha256": "830798ba8fe05562c2a69f704334ce7bb14fd8e10e68576ce2dd3087de512816",
+      "tee2_tee_offset": 59392,
+      "tee2_tee_size": 2305024,
+      "tee2_tee_sha256": "ea101a805cd0a47e2c1519e46f09cae74a49a4a39a9b2f16b2f41ac65bbeb6ac"
+    },
+    {
+      "name": "crumpet_20190926",
+      "description": "Fire OS Crumpet (20190926_190455 factory preloader + TEE1/TEE2)",
+      "boot0_gfh_end": 182344,
+      "boot0_tail_sha256": "bec7ebf89a1023dffc01b05236df43f625c55b48b2ad9a07e7e98d17f11478a9",
+      "boot0_after_donor_sha256": "c16e9ba4bf899767325e69fe19a1ba67a7c1ca88a0fe08a1806b7a24482e2f3e",
+      "oem_code_sha256": "b63d54fff8d18125d9d85ee79cfa9f7daa8c66ad79f1c81170f7cc8a2cfd88f3",
+      "bridge_variant": "crumpet_20190926",
+      "tee1_blocks_sha256": {
+        "0": "562c42ba0430fd2b01688036c55d2357cece934625b242018febc664c6988f34",
+        "1": "f3266bbf632dcc554737a9840a6ae1e224506c959d68b3824a2f5e0c1d8eb683",
+        "2": "df65a198024150c1af5d10e188c15201f4c0fe40488b8368636ccea98b97d60b",
+        "3": "ef6f3e63fdedcd3c0dff0961599f4fd7f191a0f740dd0975bc3a4db67fe6d6b7",
+        "4": "5a221af40de6b95b2b534d8c7a6b3626d7092f4aac33d4f10d2cab9b671d711b",
+        "11": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b"
+      },
+      "tee2_atf_offset": 0,
+      "tee2_atf_size": 58880,
+      "tee2_atf_sha256": "6c0138369b501d7c601bb1ab958ff24b44b3e282e5f7120a236edd1acf11ba37",
+      "tee2_tee_offset": 59392,
+      "tee2_tee_size": 2305536,
+      "tee2_tee_sha256": "d86b456a5e073b383e78db989b79a7ce1ac4ad2f82071936c12a9e7e7b56e447"
     }
   ],
   "donor_ota": {

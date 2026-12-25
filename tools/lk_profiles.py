@@ -173,6 +173,46 @@ _LK0_OVERRIDES = {
     "fastboot_cmd_handler": 0x41E1E4A4,
 }
 
+# 674eac9-20190926_190455: 2019 factory LK; shares the _SHARED .bss layout,
+# with shifted code/rodata/data_base matched in disassembly.
+_LK_20190926_OVERRIDES = {
+    "loader_entry_thumb": 0x41E1D7E5,
+    "patch_loader_entry": 0x41E1D7E4,
+    "loader_resume_thumb": 0x41E1D8F5,
+    "patch_return_true": 0x41E01C54,
+    "patch_kernel_call": 0x41E1D4AC,
+    "patch_delay_loop": 0x41E10E14,
+    "patch_initializer_call": 0x41E1D8FA,
+    "patch_dtb_call": 0x41E1C54A,
+    "patch_secondary_call": 0x41E1C4F0,
+    "patch_boot_linux_call": 0x41E1D756,
+    "patch_slot_guard": 0x41E1C73C,
+    "patch_init_branch": 0x41E1DA94,
+    "initializer_thumb": 0x41E119E1,
+    "after_initializer_thumb": 0x41E1D9D7,
+    "core_boot_thumb": 0x41E1C3B9,
+    "secondary_boot_thumb": 0x41E1C3A5,
+    "dpc_queue_thumb": 0x41E1B2AD,
+    "cleanup_1_thumb": 0x41E14471,
+    "cleanup_2_thumb": 0x41E1BD6D,
+    "cleanup_3_thumb": 0x41E12E95,
+    "cleanup_4_thumb": 0x41E1BFFD,
+    "memcpy_even": 0x41E20A00,
+    "get_devinfo_thumb": 0x41E237CD,
+    "fdt_path_offset_thumb": 0x41E213BF,
+    "fdt_setprop_thumb": 0x41E21751,
+    "mmu_entry_arm": 0x41E1A414,
+    "mmu_tail_thumb": 0x41E1AF47,
+    "data_base": 0x41E38A84,
+    "str_boot_a": 0x41E32A8D,
+    "str_slot_a": 0x41E32A81,
+    "str_memory": 0x41E3010B,
+    "str_reg": 0x41E30026,
+    "str_chosen": 0x41E33BE4,
+    "str_bootargs": 0x41E3416A,
+    "fastboot_cmd_handler": 0x41E1E3B4,
+}
+
 
 class LKProfile:
     __slots__ = ("board", "build", "description", "body_size", "body_sha256", "symbols")
@@ -205,6 +245,7 @@ CRUMPET_BUILDS = (
     "24eb7bc-20220827_065252",
     "8f885ae-20210414_064357",
     "df24712-20210312_072713",
+    "674eac9-20190926_190455",
 )
 DOEBRITE_BUILDS = ("6f7225e-20230406_233331",)
 
@@ -227,6 +268,10 @@ PROFILES = {
         "crumpet", "df24712-20210312_072713", "Crumpet 2021-03-12 (factory)",
         233832, "be7ace2f9cda6686a91014c10a29339efa814dd81c434ec88e6519269c268bcd",
         _LK0_OVERRIDES),
+    "674eac9-20190926_190455": _profile(
+        "crumpet", "674eac9-20190926_190455", "Crumpet 2019-09-26 (factory)",
+        233000, "d110cacfb693890e9e2f541f2f06724b534d3d1a3f004dd060a0d7a51d71dbe6",
+        _LK_20190926_OVERRIDES),
     "6f7225e-20230406_233331": _profile(
         "doebrite", "6f7225e-20230406_233331", "Doebrite 2023-04-06",
         233532, "0a78a3b4cdf525bdd7cf9b3cd0bb73a9a594d32ce89e8938702969c43e04142c"),

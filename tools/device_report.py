@@ -94,6 +94,8 @@ MAC_RE = re.compile(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b")
 COMPACT_MAC_RE = re.compile(r"(?i)\b((?:bt_?|wifi_?|wlan_?|eth_?)?mac(?:_addr)?\s*[:=]\s*)([0-9a-f]{12})\b")
 DSN_RE = re.compile(r"\bG0[0-9A-Z]{14}\b")
 BIN_DSN_RE = re.compile(rb"(?<![0-9A-Za-z])G0[0-9A-Z]{14}(?![0-9A-Za-z])")
+BIN_MAC_RE = re.compile(rb"(?i)(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])")
+BIN_COMPACT_MAC_RE = re.compile(rb"(?i)(?<![0-9a-z_])(?:bt_?|wifi_?|wlan_?|eth_?)?mac(?:_addr)?\s*[:=]\s*[0-9a-f]{12}(?![0-9a-f])")
 PUBKEY_LEAK_RE = re.compile(r"(?:ssh-rsa\s+[A-Za-z0-9+/=]{20,}|QAAA[A-Za-z0-9+/=]{20,})")
 BIN_PUBKEY_LEAK_RE = re.compile(rb"(?:ssh-rsa\s+[A-Za-z0-9+/=]{20,}|QAAA[A-Za-z0-9+/=]{20,})")
 INITRD_RE = re.compile(r"\binitrd=(0x[0-9a-fA-F]+|\d+),(0x[0-9a-fA-F]+|\d+)\b")
@@ -489,7 +491,7 @@ def probe_recovery_readonly(adb_path: str, serial: str, extra_secrets: Set[str])
     if cmdline_raw:
         info["cmdline"] = scrub_text(cmdline_raw.decode("utf-8", "replace").strip(), extra_secrets)
 
-    if not is_readonly:
+    if not is_readonly and info:
         ubi_script = (
             "for v in /sys/class/ubi/ubi*_*; do "
             "[ -r \"$v/name\" ] || continue; "
@@ -501,33 +503,56 @@ def probe_recovery_readonly(adb_path: str, serial: str, extra_secrets: Set[str])
         )
         ubi_raw = _adb_capture(adb, "exec-out", "sh -c " + shlex.quote(ubi_script))
         if ubi_raw:
-            lines = [line.strip() for line in ubi_raw.decode("utf-8", "replace").splitlines() if line.strip()]
+            lines = [scrub_text(line.strip(), extra_secrets) for line in ubi_raw.decode("utf-8", "replace").splitlines() if line.strip()]
             if lines:
                 info["ubi_volumes"] = lines
 
         # Read-only build.prop inspection for system_a / system_b without touching userdata/persist.
         slot_os: Dict[str, Any] = {}
-        for slot in ("a", "b"):
-            probe_script = (
-                f"blk=$(readlink -f /dev/block/crumpet/system_{slot} 2>/dev/null || true); "
-                "[ -b \"$blk\" ] || exit 0; "
-                "mp=$(mktemp -d /tmp/diag-sys.XXXXXX); "
-                "if mount -t squashfs -o ro \"$blk\" \"$mp\" 2>/dev/null; then "
-                "  for f in \"$mp/system/build.prop\" \"$mp/build.prop\" \"$mp/etc/os-release\"; do "
-                "    if [ -r \"$f\" ]; then "
-                "      echo \"FILE:$f\"; "
-                "      grep -E '^(ro\\.build\\.fingerprint|ro\\.build\\.version\\.incremental|ro\\.build\\.date|ro\\.product\\.device|ro\\.product\\.name|PRETTY_NAME|VERSION_ID|ID)=' \"$f\" 2>/dev/null || true; "
-                "    fi; "
-                "  done; "
-                "  umount \"$mp\" 2>/dev/null || true; "
-                "fi; "
-                "rmdir \"$mp\" 2>/dev/null || true"
+        try:
+            for slot in ("a", "b"):
+                probe_script = (
+                    f"blk=$(readlink -f /dev/block/crumpet/system_{slot} 2>/dev/null || true); "
+                    "[ -b \"$blk\" ] || exit 0; "
+                    "mp=$(mktemp -d /tmp/diag-sys.XXXXXX); "
+                    "if mount -t squashfs -o ro \"$blk\" \"$mp\" 2>/dev/null; then "
+                    "  for f in \"$mp/system/build.prop\" \"$mp/build.prop\" \"$mp/etc/os-release\"; do "
+                    "    if [ -r \"$f\" ]; then "
+                    "      echo \"FILE:$f\"; "
+                    "      grep -E '^(ro\\.build\\.fingerprint|ro\\.build\\.version\\.incremental|ro\\.build\\.date|ro\\.product\\.device|ro\\.product\\.name|PRETTY_NAME|VERSION_ID|ID)=' \"$f\" 2>/dev/null || true; "
+                    "    fi; "
+                    "  done; "
+                    "  umount \"$mp\" 2>/dev/null || true; "
+                    "fi; "
+                    "rmdir \"$mp\" 2>/dev/null || true"
+                )
+                raw = _adb_capture(adb, "exec-out", "sh -c " + shlex.quote(probe_script), timeout=20)
+                if raw:
+                    lines = [scrub_text(ln.strip(), extra_secrets) for ln in raw.decode("utf-8", "replace").splitlines() if ln.strip()]
+                    if lines:
+                        slot_os[f"system_{slot}"] = lines
+        finally:
+            cleanup_script = (
+                "for mp in /tmp/diag-sys.*; do "
+                "[ -d \"$mp\" ] || continue; "
+                "umount \"$mp\" 2>/dev/null || true; "
+                "rmdir \"$mp\" 2>/dev/null || true; "
+                "done"
             )
-            raw = _adb_capture(adb, "exec-out", "sh -c " + shlex.quote(probe_script), timeout=20)
-            if raw:
-                lines = [scrub_text(ln.strip(), extra_secrets) for ln in raw.decode("utf-8", "replace").splitlines() if ln.strip()]
-                if lines:
-                    slot_os[f"system_{slot}"] = lines
+            _adb_capture(adb, "exec-out", "sh -c " + shlex.quote(cleanup_script), timeout=15)
+            mounts_raw = _adb_capture(adb, "exec-out", "cat /proc/mounts", timeout=15)
+            mount_lines = [
+                ln.split()
+                for ln in (mounts_raw.decode("utf-8", "replace").splitlines() if mounts_raw else [])
+                if ln.strip()
+            ]
+            if not mount_lines or not all(
+                len(parts) == 6 and parts[1].startswith("/") and parts[4].isdigit() and parts[5].isdigit()
+                for parts in mount_lines
+            ):
+                raise RuntimeError("Could not verify /proc/mounts cleanup after system slot diagnostics")
+            if any(parts[1].startswith("/tmp/diag-sys.") for parts in mount_lines):
+                raise RuntimeError("Diagnostic mountpoint /tmp/diag-sys.* remained mounted after system slot probe")
         if slot_os:
             info["system_slots"] = slot_os
 
@@ -1100,12 +1125,17 @@ def _check_firmware_support(output_dir: Path, board: str, active_slot: Optional[
     return findings
 
 
+UNKNOWN_FIRMWARE_CONTACT = (
+    "opening an issue at https://github.com/Devily0204/echo-mt8167-installer/issues "
+    "or emailing echomt8167installer@gmail.com"
+)
+
+
 def _unknown_firmware_guidance(report: Dict[str, Any]) -> str:
-    issue = "opening an issue at https://github.com/Devily0204/echo-mt8167-installer/issues to let us know how we can reach out to you"
     bkp = report.get("backup") or {}
     if bkp.get("backup_type") == "privacy" and bkp.get("state") == "complete":
-        return f"Please consider {issue} (this privacy backup is already sanitized)."
-    return f"Please consider creating a sanitized privacy backup (Mode 0) and {issue}."
+        return f"Please consider {UNKNOWN_FIRMWARE_CONTACT} (this privacy backup is already sanitized)."
+    return f"Please consider creating a sanitized privacy backup (Mode 0) and {UNKNOWN_FIRMWARE_CONTACT}."
 
 
 def build_report(
@@ -1286,7 +1316,7 @@ def format_report_text(report: Dict[str, Any]) -> str:
     fb = report.get("fastboot")
     lines.append("## 1. Fastboot (getvar all)")
     if not fb:
-        lines.append("Not captured (device was already in RAM recovery).")
+        lines.append("Not captured.")
     else:
         lines.append(f"- Product:                {fb.get('product') or '<unknown>'}")
         lines.append(f"- Detected board:         {fb.get('board') or '<unsupported>'}")
