@@ -5,7 +5,17 @@
 set -eu
 root=${CRUMPET_STORAGE_ROOT:-}
 PATH="${root}/sbin:/sbin:/system/bin:${PATH}"
-status=$("${root}/sbin/crumpet-mtd" bcb-status "${root}/dev/mtd/mtd9") || exit 1
+status=
+for _ in 1 2 3 4; do
+  if status=$("${root}/sbin/crumpet-mtd" bcb-status "${root}/dev/mtd/mtd9" 2>/dev/null) && [ -n "$status" ]; then
+    break
+  fi
+  status=
+  sleep 1
+done
+if [ -z "$status" ]; then
+  status=$("${root}/sbin/crumpet-mtd" bcb-status "${root}/dev/mtd/mtd9") || exit 1
+fi
 a=$(printf '%s\n' "$status" | sed -n 's/.*slot_a=\([0-9a-f]*\).*/\1/p')
 b=$(printf '%s\n' "$status" | sed -n 's/.*slot_b=\([0-9a-f]*\).*/\1/p')
 [ -n "$a" ] && [ -n "$b" ] || { echo "BCB slot state unavailable" >&2; exit 1; }

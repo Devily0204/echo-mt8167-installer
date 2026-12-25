@@ -4,8 +4,11 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -151,6 +154,47 @@ class MiniRecoveryTests(unittest.TestCase):
         self.assertEqual(manifest["kernel_size"], hex(ns6548_len + 0x200))
         self.assertLess(int(manifest["dummy_ramdisk_offset"], 16) + int(manifest["dummy_ramdisk_size"], 16), fb.STAGE_OFF)
         self.assertEqual(bundle[:8], b"ANDROID!")
+
+    def test_active_slot_script_retries_transient_bcb_failure_and_keeps_stderr_clean(self):
+        git_sh = Path(r"C:\Program Files\Git\bin\sh.exe")
+        sh = shutil.which("sh") or (str(git_sh) if git_sh.is_file() else None)
+        if not sh:
+            self.skipTest("POSIX sh unavailable")
+        script = REPO / "recovery/initramfs/sbin/crumpet-active-slot.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sbin = root / "sbin"
+            sbin.mkdir()
+            (sbin / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+            (sbin / "sleep").chmod(0o755)
+            mtd = sbin / "crumpet-mtd"
+            mtd.write_text(
+                "#!/bin/sh\n"
+                "n=$(cat ./count 2>/dev/null || echo 0)\n"
+                "n=$((n + 1))\n"
+                "printf '%s' \"$n\" > ./count\n"
+                "if [ \"$n\" -le \"$FAIL_COUNT\" ]; then echo \"mtdtool: busy ($n)\" >&2; exit 1; fi\n"
+                "echo 'record_block=3 slot_a=8f slot_b=8e'\n",
+                encoding="utf-8", newline="\n",
+            )
+            mtd.chmod(0o755)
+            base_env = {**os.environ, "CRUMPET_STORAGE_ROOT": "."}
+            # 1. Transient failure on first 2 calls -> retries silently and resolves slot 'a'.
+            r_ok = subprocess.run(
+                [sh, str(script)], cwd=td, env={**base_env, "FAIL_COUNT": "2"},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(r_ok.stdout.strip(), "a")
+            self.assertEqual(r_ok.stderr, "")
+            # 2. Persistent failure on all 5 calls -> exits 1 and surfaces final stderr.
+            (root / "count").unlink()
+            r_fail = subprocess.run(
+                [sh, str(script)], cwd=td, env={**base_env, "FAIL_COUNT": "9"},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertIn("mtdtool: busy (5)", r_fail.stderr)
 
 
 if __name__ == "__main__":
