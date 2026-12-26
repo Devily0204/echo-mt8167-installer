@@ -252,6 +252,8 @@ def get_usb_backend(libusb_dir: Path | str | None = None):
             sys.platform, ("libusb-1.0.so.0", "libusb-1.0.so")
         )
         library = next((target_dir / n for n in names if (target_dir / n).is_file()), target_dir / names[0])
+        if not library.is_file():
+            raise RuntimeError(f"Cannot load libusb from {library}")
         backend = usb.backend.libusb1.get_backend(find_library=lambda _n, p=str(library): p)
         if backend is None:
             raise RuntimeError(f"Cannot load libusb from {library}")

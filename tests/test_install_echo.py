@@ -192,7 +192,7 @@ class TestInstallCrumpetWizard(unittest.TestCase):
                         patch.object(wizard, "capture_fastboot_diagnostics", return_value=fb_payload), \
                         patch("builtins.input", return_value=""):
                     wizard.run_wizard(parser.parse_args(argv), bundle=fake_bundle)
-                probe_mock.assert_called_once_with(sys.executable)
+                probe_mock.assert_called_once_with(sys.executable, None)
 
                 self.assertTrue((out_dir / "device-report.txt").is_file())
                 self.assertTrue((out_dir / "device-report.json").is_file())
@@ -524,13 +524,22 @@ class TestInstallCrumpetWizard(unittest.TestCase):
             # Exit 0 -> found
             with patch.object(wizard.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
                 self.assertTrue(wizard.check_fastboot_interface("/py"))
-            # Exit 1 -> device not present (not backend error)
-            buf1 = io.StringIO()
-            with patch.object(wizard.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="")), \
-                    contextlib.redirect_stdout(buf1):
+            # Exit 3 -> device not present (not backend error)
+            buf3 = io.StringIO()
+            with patch.object(wizard.subprocess, "run", return_value=SimpleNamespace(returncode=3, stdout="", stderr="")), \
+                    contextlib.redirect_stdout(buf3):
                 self.assertFalse(wizard.check_fastboot_interface("/py"))
-            self.assertIn("Cannot see the Crumpet Fastboot USB device", buf1.getvalue())
-            # Exit 2 -> backend error is surfaced instead of swallowed
+            self.assertIn("Cannot see the Crumpet Fastboot USB device", buf3.getvalue())
+            # Exit 1 (unhandled Python error, e.g. ImportError) -> surfaced, NOT mistaken for missing device or missing libusb
+            buf1 = io.StringIO()
+            with patch.object(
+                wizard.subprocess, "run",
+                return_value=SimpleNamespace(returncode=1, stdout="", stderr="ModuleNotFoundError: No module named 'lk_fastboot'"),
+            ), contextlib.redirect_stdout(buf1):
+                self.assertFalse(wizard.check_fastboot_interface("/py"))
+            self.assertIn("Fastboot USB probe failed: ModuleNotFoundError", buf1.getvalue())
+            self.assertNotIn("brew install libusb", buf1.getvalue())
+            # Exit 2 -> backend error is surfaced with macOS Homebrew hint
             buf2 = io.StringIO()
             with patch.object(
                 wizard.subprocess, "run",
