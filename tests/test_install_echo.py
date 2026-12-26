@@ -515,6 +515,31 @@ class TestInstallCrumpetWizard(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "device-report.txt"):
                     wizard.run_device_backup("/py", Path("/b"), "/adb", "SER", out_dir)
 
+    def test_check_fastboot_interface_surfaces_macos_backend_error(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        with patch.object(wizard.sys, "platform", "darwin"):
+            # Exit 0 -> found
+            with patch.object(wizard.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+                self.assertTrue(wizard.check_fastboot_interface("/py"))
+            # Exit 1 -> device not present (not backend error)
+            buf1 = io.StringIO()
+            with patch.object(wizard.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="")), \
+                    contextlib.redirect_stdout(buf1):
+                self.assertFalse(wizard.check_fastboot_interface("/py"))
+            self.assertIn("Cannot see the Crumpet Fastboot USB device", buf1.getvalue())
+            # Exit 2 -> backend error is surfaced instead of swallowed
+            buf2 = io.StringIO()
+            with patch.object(
+                wizard.subprocess, "run",
+                return_value=SimpleNamespace(returncode=2, stdout="", stderr="No libusb backend available"),
+            ), contextlib.redirect_stdout(buf2):
+                self.assertFalse(wizard.check_fastboot_interface("/py"))
+            self.assertIn("Fastboot USB probe failed: No libusb backend available", buf2.getvalue())
+            self.assertIn("brew install libusb", buf2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
