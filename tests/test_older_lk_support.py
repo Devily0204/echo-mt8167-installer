@@ -36,18 +36,20 @@ import slot_loader
 CRUMPET_LK_2019 = "674eac9-20190926_190455"
 CRUMPET_LK0 = "df24712-20210312_072713"
 CRUMPET_LK1 = "8f885ae-20210414_064357"
+CRUMPET_LK_202204 = "8680deb-20220401_063524"
 CRUMPET_LK2 = "24eb7bc-20220827_065252"
 CRUMPET_LK3 = "0db8914-20221005_064411"
 CRUMPET_STOCK = "6f7225e-20230407_002912"
 DOEBRITE_STOCK = "6f7225e-20230406_233331"
-CRUMPET_ALL = (CRUMPET_STOCK, CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_2019)
-CRUMPET_OLDER = (CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_2019)
+CRUMPET_ALL = (CRUMPET_STOCK, CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_2019)
+CRUMPET_OLDER = (CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_2019)
 TEST_SERIAL = "G091470502050TEST"
 
 EXPECTED_LKS = {
     CRUMPET_LK_2019: (233000, "d110cacfb693890e9e2f541f2f06724b534d3d1a3f004dd060a0d7a51d71dbe6"),
     CRUMPET_LK0: (233832, "be7ace2f9cda6686a91014c10a29339efa814dd81c434ec88e6519269c268bcd"),
     CRUMPET_LK1: (232680, "01d3eb98502b483953bda99cef04ff0a81dd7c47442f60d3e66aa3a6c29d664a"),
+    CRUMPET_LK_202204: (233364, "6c68c4c3deb2fce36ff1b2cba42e6da5f9dbe9e44ee49cdc01fcce4684f3f043"),
     CRUMPET_LK2: (233508, "a1c958ad856a44afa61c604862c6c1bd0032eac73c98cef3501c79e2c0b27dd3"),
     CRUMPET_LK3: (233532, "9c92a5e25f0199cfb793bf89949986eeccb83cf1ba918c4ef660ae34bf7a318a"),
     CRUMPET_STOCK: (233532, "088639251451affc04b21b8491fe46b0e315c307d1fb4f14033aeee812be5b41"),
@@ -57,6 +59,7 @@ STAGE_SHA256 = {
     CRUMPET_STOCK: "8f4fdc3833f40fa327b815506ae0d9c440df917bec1dda9ab8a0afe3ddd04b4c",
     CRUMPET_LK3: "8f4fdc3833f40fa327b815506ae0d9c440df917bec1dda9ab8a0afe3ddd04b4c",
     CRUMPET_LK2: "fa32935a5cd290e58e7d8593f6cfcc55cdf8332aff659722852798651abe2595",
+    CRUMPET_LK_202204: "1ba0ab84722717f3ad2feada4274e11c3d2bd202c6d62761864f1772cf405a25",
     CRUMPET_LK1: "b677aba94a13fac6134d85a5365610afe27834533358ff392fc1cc46a5af6fb2",
     CRUMPET_LK0: "b22751c4f49b265f879e8b8f43592146e07c16d59a9e89c1763e93a30506bbe2",
     CRUMPET_LK_2019: "90bdfa2288c0b54a7bca4c3fe728054691670cff47924b1391c80b1e2e384b61",
@@ -832,6 +835,8 @@ class BootchainProfileTests(unittest.TestCase):
     def test_slot_loader_lk_sizes_and_offsets_roundtrip_through_post_ota_block11(self):
         for variant, tee_size in (("ns6555", 0x232C00), ("ns6548", 0x232E00)):
             for lk_body_size, lk_offset in ((233532, 0x100000), (233508, 0x280000),
+                                            (233364, 0x100000), (233364, 0x280000),
+                                            (233000, 0x100000), (233000, 0x280000),
                                             (232680, 0x100000), (232680, 0x280000)):
                 with self.subTest(variant=variant, tee_size=hex(tee_size),
                                   lk_body_size=lk_body_size, lk_offset=hex(lk_offset)):
@@ -1305,6 +1310,12 @@ class BootchainProfileTests(unittest.TestCase):
             "cab52071982468af1c701875f193bcdeb888301b82d39327c3106eb9d2a67371": (
                 "fireos-crumpet-ns6555-4307n", "19f0d5fa",
                 "244cc751573442e9cd651646e8713f9a9353a173adb2aaaa8ed6d4c4ef48e136"),
+            "737c4eb0eb63ec463083c7775aa5e6e23de38f1b7285fd44f2f42e8f07d68de8": (
+                "fireos-crumpet-ns6556-4397n", "19f0d5fa",
+                "98d38559aef624a3b1073badcdf40535f3044cd2a1bf16a2902ff7f556b4b136"),
+            "f1d2d343e2feb46990eb334ba2f1738d63957821c9fabefa7a33e6c1549e37ab": (
+                "fireos-crumpet-ns6558-4521n", "19f0d5fa",
+                "911079ce94cb024c30baa0da70202c431959cdd4bd44a162a9f23811245e3c10"),
             "d8d7e809eb6a96b71877623e39eca744b103929eb91f2b0479170147c8548067": (
                 "fireos-crumpet-ns6559-4660n", "19f0d5fa",
                 "c1b66a726923e33bd9496afea263c588c981454586dcc249e2bcba9d396f140a"),
