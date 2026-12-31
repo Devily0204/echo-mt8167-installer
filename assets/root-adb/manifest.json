@@ -35,6 +35,22 @@
       "patched_sha256": "792b87c929f361f1cafad8ff7803dd9ac7e25b047adcf19b16126ccb36ce3a7e"
     },
     {
+      "name": "fireos-crumpet-ns6564-5413n",
+      "source_sha256": "cae875c4df817e585d722d1ce64819fc573f8ecef5b0dbad6c92bd7ef9bd441b",
+      "offset": 1430,
+      "expected_hex": "19f02dfb",
+      "replacement_hex": "012000bf",
+      "patched_sha256": "c5ba1f427f2591af775b7388072163c15abbaf233f60b2e0e1ac28c3de016fc4"
+    },
+    {
+      "name": "fireos-crumpet-ns6562-5143n",
+      "source_sha256": "ec5b7a529e5a71f3742f64cedcf6271e46d1d300877622390cbb879d4197accf",
+      "offset": 1430,
+      "expected_hex": "19f02dfb",
+      "replacement_hex": "012000bf",
+      "patched_sha256": "b617025c6e89f64b91bf290f85f46baed3b5f61c49b5ec145fc617e15a2d9420"
+    },
+    {
       "name": "fireos-crumpet-ns6561-4955n",
       "source_sha256": "498909cb85487743ff425169c74fcc5546d5f88474a3cdcc9c8dd63d438c3cb4",
       "offset": 1430,
