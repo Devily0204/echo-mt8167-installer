@@ -1319,6 +1319,12 @@ class BootchainProfileTests(unittest.TestCase):
             "d8d7e809eb6a96b71877623e39eca744b103929eb91f2b0479170147c8548067": (
                 "fireos-crumpet-ns6559-4660n", "19f0d5fa",
                 "c1b66a726923e33bd9496afea263c588c981454586dcc249e2bcba9d396f140a"),
+            "ec5b7a529e5a71f3742f64cedcf6271e46d1d300877622390cbb879d4197accf": (
+                "fireos-crumpet-ns6562-5143n", "19f02dfb",
+                "b617025c6e89f64b91bf290f85f46baed3b5f61c49b5ec145fc617e15a2d9420"),
+            "cae875c4df817e585d722d1ce64819fc573f8ecef5b0dbad6c92bd7ef9bd441b": (
+                "fireos-crumpet-ns6564-5413n", "19f02dfb",
+                "c5ba1f427f2591af775b7388072163c15abbaf233f60b2e0e1ac28c3de016fc4"),
             "7565e2f6378d4d3eb6432f0784719cbdc1377c01ef043c90481249fef9f94526": (
                 "fireos-crumpet-2019-7565e2f6", "19f0bdfa",
                 "ce3d7e29feea0365b65e5b0000b32feaf1eed1def67113c5480f942054699579"),
