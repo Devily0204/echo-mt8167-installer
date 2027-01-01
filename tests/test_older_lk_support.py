@@ -34,6 +34,7 @@ import run_echo_fastboot as runner
 import slot_loader
 
 CRUMPET_LK_2019 = "674eac9-20190926_190455"
+CRUMPET_LK_202004 = "8f1409d-20200425_062215"
 CRUMPET_LK0 = "df24712-20210312_072713"
 CRUMPET_LK1 = "8f885ae-20210414_064357"
 CRUMPET_LK_202204 = "8680deb-20220401_063524"
@@ -41,12 +42,13 @@ CRUMPET_LK2 = "24eb7bc-20220827_065252"
 CRUMPET_LK3 = "0db8914-20221005_064411"
 CRUMPET_STOCK = "6f7225e-20230407_002912"
 DOEBRITE_STOCK = "6f7225e-20230406_233331"
-CRUMPET_ALL = (CRUMPET_STOCK, CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_2019)
-CRUMPET_OLDER = (CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_2019)
+CRUMPET_ALL = (CRUMPET_STOCK, CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_202004, CRUMPET_LK_2019)
+CRUMPET_OLDER = (CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_202004, CRUMPET_LK_2019)
 TEST_SERIAL = "G091470502050TEST"
 
 EXPECTED_LKS = {
     CRUMPET_LK_2019: (233000, "d110cacfb693890e9e2f541f2f06724b534d3d1a3f004dd060a0d7a51d71dbe6"),
+    CRUMPET_LK_202004: (232968, "22eb850c4997f3e7d286d2c2ce68108fa7182d00a90b512a37a813b9c6c403e7"),
     CRUMPET_LK0: (233832, "be7ace2f9cda6686a91014c10a29339efa814dd81c434ec88e6519269c268bcd"),
     CRUMPET_LK1: (232680, "01d3eb98502b483953bda99cef04ff0a81dd7c47442f60d3e66aa3a6c29d664a"),
     CRUMPET_LK_202204: (233364, "6c68c4c3deb2fce36ff1b2cba42e6da5f9dbe9e44ee49cdc01fcce4684f3f043"),
@@ -62,6 +64,7 @@ STAGE_SHA256 = {
     CRUMPET_LK_202204: "1ba0ab84722717f3ad2feada4274e11c3d2bd202c6d62761864f1772cf405a25",
     CRUMPET_LK1: "b677aba94a13fac6134d85a5365610afe27834533358ff392fc1cc46a5af6fb2",
     CRUMPET_LK0: "b22751c4f49b265f879e8b8f43592146e07c16d59a9e89c1763e93a30506bbe2",
+    CRUMPET_LK_202004: "93235a0e8a8d98426057cbf9598d6358876d2e43b6ce43533fa3ebad359d0033",
     CRUMPET_LK_2019: "90bdfa2288c0b54a7bca4c3fe728054691670cff47924b1391c80b1e2e384b61",
 }
 MINIMAL_STAGE_SHA256 = "23182fa115d50c42236199c3964662d6a283b50e118c3dab999cd3d5674b87b7"
@@ -833,10 +836,11 @@ class BootchainProfileTests(unittest.TestCase):
         return b"".join((self.block11_prefix, stage, self.block11_suffix)), profile
 
     def test_slot_loader_lk_sizes_and_offsets_roundtrip_through_post_ota_block11(self):
-        for variant, tee_size in (("ns6555", 0x232C00), ("ns6548", 0x232E00)):
+        for variant, tee_size in (("ns6555", 0x232C00), ("ns6548", 0x232E00), ("crumpet_20191028", 0x232E00)):
             for lk_body_size, lk_offset in ((233532, 0x100000), (233508, 0x280000),
                                             (233364, 0x100000), (233364, 0x280000),
                                             (233000, 0x100000), (233000, 0x280000),
+                                            (232968, 0x100000), (232968, 0x280000),
                                             (232680, 0x100000), (232680, 0x280000)):
                 with self.subTest(variant=variant, tee_size=hex(tee_size),
                                   lk_body_size=lk_body_size, lk_offset=hex(lk_offset)):
@@ -1049,6 +1053,7 @@ class BootchainProfileTests(unittest.TestCase):
                     (lambda *_a, **_kw: False, "matching exactly one qualified stock profile"),
                     (is_ns6548, "requires --lk-image"),
                     (lambda _b, _t, profile=None: profile["name"] == "crumpet_20190926", "requires --lk-image"),
+                    (lambda _b, _t, profile=None: profile["name"] == "crumpet_20191028", "requires --lk-image"),
                     (lambda _b, _t, profile=None: profile["name"] == "crumpet_20230607", "requires --lk-image"),
                 ):
                     with patch.object(sys, "argv", base_argv), \
@@ -1304,6 +1309,9 @@ class BootchainProfileTests(unittest.TestCase):
         by_sha = {item["source_sha256"]: item for item in manifest["adbd_patches"]}
         self.assertEqual(len(by_sha), len(manifest["adbd_patches"]))
         for source_sha, (name, expected_hex, patched_sha) in {
+            "049e494758e22bc89883b3adccbbfe79a4bdacb98a9fa38e5e95c720ff4bdc55": (
+                "fireos-crumpet-ns6545-2990n", "19f0d5fa",
+                "0b70ef49201719d7694ebf5b5cc7c5cb6fa7418349dd2c0ddadac3ccc3fbca9d"),
             "62cb132d943c8e84839821daa295bdde35dec2684656004becda8ad7a34c048c": (
                 "fireos-crumpet-ns6548-3252n", "19f0d5fa",
                 "6e2c6a770b1da75d190ac806307aee821f88254333783aff55237f8ca952f961"),
@@ -1335,32 +1343,41 @@ class BootchainProfileTests(unittest.TestCase):
                               spec["replacement_hex"], spec["patched_sha256"]),
                              (name, 1430, expected_hex, "012000bf", patched_sha))
 
-    def test_crumpet_20190926_bootchain_profile_and_shorter_gfh_tail(self):
+    def test_crumpet_2019_bootchain_profiles_and_shorter_gfh_tail(self):
         profs = {p["name"]: p for p in firmware_profile.get_stock_profiles()}
-        self.assertIn("crumpet_20190926", profs)
-        prof = profs["crumpet_20190926"]
-        bridge = firmware_profile.select_firmware_bridge(
-            prof["tee2_atf_size"], prof["tee2_tee_size"],
-            oem_code_sha256=prof["oem_code_sha256"],
-        )
-        self.assertEqual(struct.unpack_from("<I", bridge, 0x0094)[0], 0xE3059BA1)
-        self.assertEqual(struct.unpack_from("<I", bridge, 0x02E4)[0], 0xE3026B58)
-        self.assertEqual(struct.unpack_from("<I", bridge, 0x0680)[0], 0x00216281)
-
-        # gfh_end (0x2c848) < donor_end (0x2c890): canonical_boot0_after_donor normalizes erased tail.
         donor_end = 0x2C890
-        gfh_end = prof["boot0_gfh_end"]
-        self.assertLess(gfh_end, donor_end)
-        boot0 = bytearray(firmware_profile.BLOCK)
-        boot0[0x8000:0x8004] = b"MMM\x01"
-        struct.pack_into("<I", boot0, 0x8020, donor_end - 0x8000)
-        boot0[0x2CC00:] = b"\xff" * (firmware_profile.BLOCK - 0x2CC00)
-        norm = firmware_profile.canonical_boot0_after_donor(bytes(boot0), donor_end, gfh_end)
-        self.assertEqual(hashlib.sha256(norm).hexdigest(), prof["boot0_after_donor_sha256"])
-        # Non-monotonic garbage past donor_end must NOT be normalized.
-        boot0[0x2CE00] = 0x42
-        bad = firmware_profile.canonical_boot0_after_donor(bytes(boot0), donor_end, gfh_end)
-        self.assertNotEqual(hashlib.sha256(bad).hexdigest(), prof["boot0_after_donor_sha256"])
+        for name, exp_gfh, exp_094, exp_2e4, exp_680, exp_bridge_sha in (
+            ("crumpet_20190926", 182344, 0xE3059BA1, 0xE3026B58, 0x00216281, None),
+            ("crumpet_20191028", 182248, 0xE3059B71, 0xE3026AF8, 0x00216251,
+             "5d238490937b02be417c97394b1998847f22c44ff947fc01d02e9ac183e8ad8b"),
+        ):
+            with self.subTest(profile=name):
+                self.assertIn(name, profs)
+                prof = profs[name]
+                bridge = firmware_profile.select_firmware_bridge(
+                    prof["tee2_atf_size"], prof["tee2_tee_size"],
+                    oem_code_sha256=prof["oem_code_sha256"],
+                )
+                self.assertEqual(struct.unpack_from("<I", bridge, 0x0094)[0], exp_094)
+                self.assertEqual(struct.unpack_from("<I", bridge, 0x02E4)[0], exp_2e4)
+                self.assertEqual(struct.unpack_from("<I", bridge, 0x0680)[0], exp_680)
+                if exp_bridge_sha is not None:
+                    self.assertEqual(hashlib.sha256(bridge).hexdigest(), exp_bridge_sha)
+
+                # gfh_end < donor_end (0x2c890): canonical_boot0_after_donor normalizes erased tail.
+                gfh_end = prof["boot0_gfh_end"]
+                self.assertEqual(gfh_end, exp_gfh)
+                self.assertLess(gfh_end, donor_end)
+                boot0 = bytearray(firmware_profile.BLOCK)
+                boot0[0x8000:0x8004] = b"MMM\x01"
+                struct.pack_into("<I", boot0, 0x8020, donor_end - 0x8000)
+                boot0[0x2CC00:] = b"\xff" * (firmware_profile.BLOCK - 0x2CC00)
+                norm = firmware_profile.canonical_boot0_after_donor(bytes(boot0), donor_end, gfh_end)
+                self.assertEqual(hashlib.sha256(norm).hexdigest(), prof["boot0_after_donor_sha256"])
+                # Non-monotonic garbage past donor_end must NOT be normalized.
+                boot0[0x2CE00] = 0x42
+                bad = firmware_profile.canonical_boot0_after_donor(bytes(boot0), donor_end, gfh_end)
+                self.assertNotEqual(hashlib.sha256(bad).hexdigest(), prof["boot0_after_donor_sha256"])
 
 
 if __name__ == "__main__":
