@@ -5,4 +5,4 @@ PATH=/sbin:/system/bin:$PATH
 case "$1" in boot_a|boot_b) ;; *) exit 2 ;; esac
 device=$(readlink -f "/dev/crumpet/mtd/$1")
 [ ! -e "$2" ] || { echo "Backup destination already exists" >&2; exit 1; }
-crumpet-mtd read "$device" 0 15990784 "$2"
+crumpet-mtd read-logical "$device" 0 "$2"

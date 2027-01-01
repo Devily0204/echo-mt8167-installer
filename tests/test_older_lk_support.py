@@ -942,8 +942,7 @@ class BootchainProfileTests(unittest.TestCase):
                 json.dumps({"crumpet-bootchain_sha256": hashlib.sha256(helper_bytes).hexdigest()}))
             state = {"boot0": stock_boot0, "tee1": stock_tee1, "lka_readable": False, "stock": True}
             staged = {}
-            dev_sizes = {"/dev/mtd/mtd0": sizes["brhgptpl_0"], "/dev/mtd/mtd12": sizes["tee1"],
-                         "/dev/mtd/mtd14": sizes["tee2"]}
+            dev_sizes = {f"/dev/mtd/mtd{mtd_nums[n]}": sz for n, (_, sz) in firmware_profile.REQUIRED_PARTITIONS.items()}
             dev_keys = {"/dev/mtd/mtd0": "boot0", "/dev/mtd/mtd12": "tee1"}
 
             def fake_run(cmd, **_kw):
@@ -954,6 +953,8 @@ class BootchainProfileTests(unittest.TestCase):
                     out = mtd_table.encode()
                 elif t[0] == "shell" and "info" in t[1]:
                     out = f"size={dev_sizes[t[1].split()[-1]]} erasesize=262144 writesize=4096\n".encode()
+                elif t[0] == "shell" and " badblocks " in t[1]:
+                    out = f"blocks={dev_sizes[t[1].split()[-1]] // 262144} bad=0 offsets=none\n".encode()
                 elif t[0] == "push":
                     staged[t[2]] = Path(t[1]).read_bytes()
                 elif t[0] == "shell" and " check " in t[1]:
@@ -1230,8 +1231,7 @@ class BootchainProfileTests(unittest.TestCase):
                 json.dumps({"crumpet-bootchain_sha256": hashlib.sha256(helper_bytes).hexdigest()}))
             state = {"boot0": ns48_boot0, "tee1": tee1}
             staged = {}
-            dev_sizes = {"/dev/mtd/mtd0": sizes["brhgptpl_0"], "/dev/mtd/mtd12": sizes["tee1"],
-                         "/dev/mtd/mtd14": sizes["tee2"]}
+            dev_sizes = {f"/dev/mtd/mtd{mtd_nums[n]}": sz for n, (_, sz) in firmware_profile.REQUIRED_PARTITIONS.items()}
 
             def fake_write_cand(output, _data, tee1=None, **_kw):
                 output.mkdir(parents=True, exist_ok=True)
@@ -1248,6 +1248,8 @@ class BootchainProfileTests(unittest.TestCase):
                     out = mtd_table.encode()
                 elif t[0] == "shell" and "info" in t[1]:
                     out = f"size={dev_sizes[t[1].split()[-1]]} erasesize=262144 writesize=4096\n".encode()
+                elif t[0] == "shell" and " badblocks " in t[1]:
+                    out = f"blocks={dev_sizes[t[1].split()[-1]] // 262144} bad=0 offsets=none\n".encode()
                 elif t[0] == "push":
                     staged[t[2]] = Path(t[1]).read_bytes()
                 elif t[0] == "shell" and (" check " in t[1] or "rm -f" in t[1]):

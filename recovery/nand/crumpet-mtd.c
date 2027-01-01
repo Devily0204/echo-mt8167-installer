@@ -48,7 +48,9 @@ static void die(const char *what) {
 }
 
 static void usage(const char *argv0) {
-    fprintf(stderr, "Usage: %s info DEV | check DEV OFFSET LENGTH | read DEV OFFSET LENGTH FILE | write DEV OFFSET FILE\n"
+    fprintf(stderr, "Usage: %s info DEV | badblocks DEV | check DEV OFFSET LENGTH\n"
+                    "  read DEV OFFSET LENGTH FILE | read-logical DEV LENGTH FILE\n"
+                    "  write DEV OFFSET FILE | write-logical DEV FILE\n"
                     "  bcb-status DEV | bcb-read DEV FILE | bcb-write DEV FILE\n"
                     "  bcb-activate DEV a|b | bcb-success DEV a|b\n", argv0);
     exit(2);
@@ -248,6 +250,139 @@ static void cmd_info(const char *dev) {
            " oobsize=%" PRIu32 "\n",
            info.type, info.flags, info.size, info.erasesize, info.writesize,
            info.oobsize);
+    close(fd);
+}
+
+static void cmd_badblocks(const char *dev) {
+    int fd = open_dev(dev, O_RDONLY);
+    struct mtd_info_user info;
+    get_info(fd, dev, &info);
+    uint64_t limit = g_max_io_size ? g_max_io_size : info.size;
+    if (limit == 0 || (limit % info.erasesize) != 0) {
+        fprintf(stderr, "mtdtool: %s: unaligned MTD size\n", dev);
+        exit(1);
+    }
+    uint32_t total = (uint32_t)(limit / info.erasesize);
+    uint64_t *bad_offs = malloc((size_t)total * sizeof(uint64_t));
+    if (!bad_offs)
+        die("malloc");
+    uint32_t bad_count = 0;
+    for (uint64_t off = 0; off < limit; off += info.erasesize) {
+        if (block_is_bad(fd, off))
+            bad_offs[bad_count++] = off;
+    }
+    printf("blocks=%" PRIu32 " bad=%" PRIu32 " offsets=", total, bad_count);
+    if (bad_count == 0) {
+        printf("none\n");
+    } else {
+        for (uint32_t i = 0; i < bad_count; ++i)
+            printf("%s0x%" PRIx64, i ? "," : "", bad_offs[i]);
+        printf("\n");
+    }
+    free(bad_offs);
+    close(fd);
+}
+
+static void cmd_read_logical(const char *dev, uint64_t length, const char *output) {
+    int fd = open_dev(dev, O_RDONLY);
+    struct mtd_info_user info;
+    get_info(fd, dev, &info);
+    uint64_t limit = g_max_io_size ? g_max_io_size : info.size;
+    if (length > limit) {
+        fprintf(stderr, "mtdtool: logical length 0x%" PRIx64 " exceeds 0x%" PRIx64 "\n",
+                length, limit);
+        exit(2);
+    }
+    FILE *out = fopen(output, "wb");
+    if (!out)
+        die(output);
+    uint8_t *block = malloc(info.erasesize);
+    if (!block)
+        die("malloc");
+    uint64_t written = 0;
+    for (uint64_t off = 0; off < limit; off += info.erasesize) {
+        if (length > 0 && written >= length)
+            break;
+        if (block_is_bad(fd, off))
+            continue;
+        uint64_t want = info.erasesize;
+        if (length > 0 && length - written < want)
+            want = length - written;
+        read_exact(fd, off, block, want);
+        if (fwrite(block, 1, (size_t)want, out) != (size_t)want)
+            die("fwrite");
+        written += want;
+    }
+    free(block);
+    if (fclose(out) != 0)
+        die("fclose");
+    close(fd);
+    if (length > 0 && written != length) {
+        unlink(output);
+        fprintf(stderr, "mtdtool: insufficient good blocks (wanted %" PRIu64 ", got %" PRIu64 ")\n",
+                length, written);
+        exit(1);
+    }
+    printf("read_logical=%" PRIu64 " output=%s\n", written, output);
+}
+
+static void cmd_write_logical(const char *dev, const char *input) {
+    FILE *in = fopen(input, "rb");
+    if (!in)
+        die(input);
+    uint64_t input_size = file_size(in);
+    if (input_size == 0) {
+        fprintf(stderr, "mtdtool: zero length\n");
+        exit(2);
+    }
+    int fd = open_dev(dev, O_RDWR);
+    struct mtd_info_user info;
+    get_info(fd, dev, &info);
+    uint64_t limit = g_max_io_size ? g_max_io_size : info.size;
+    uint64_t block_size = info.erasesize;
+    uint64_t write_size = info.writesize;
+    uint64_t good_bytes = 0;
+    for (uint64_t off = 0; off < limit; off += block_size) {
+        if (!block_is_bad(fd, off))
+            good_bytes += block_size;
+    }
+    if (input_size > good_bytes) {
+        fprintf(stderr,
+                "mtdtool: insufficient good blocks for logical write (need %" PRIu64
+                ", have %" PRIu64 ")\n",
+                input_size, good_bytes);
+        exit(1);
+    }
+    uint8_t *block = malloc(block_size);
+    if (!block)
+        die("malloc");
+    uint64_t remaining = input_size;
+    uint64_t phys = 0;
+    while (remaining > 0) {
+        while (phys < limit && block_is_bad(fd, phys))
+            phys += block_size;
+        if (phys >= limit) {
+            fprintf(stderr, "mtdtool: ran out of good blocks during logical write\n");
+            exit(1);
+        }
+        uint64_t chunk = (remaining > block_size) ? block_size : remaining;
+        uint64_t padded = (chunk + write_size - 1) & ~(write_size - 1);
+        memset(block, 0xff, (size_t)padded);
+        if (fread(block, 1, (size_t)chunk, in) != (size_t)chunk) {
+            fprintf(stderr, "mtdtool: short input read\n");
+            exit(1);
+        }
+        erase_range(fd, &info, phys, block_size);
+        write_exact(fd, phys, block, padded);
+        verify_range(fd, phys, block, padded);
+        printf("wrote logical block offset=0x%" PRIx64 " size=0x%" PRIx64 " verify=1\n",
+               phys, padded);
+        remaining -= chunk;
+        phys += block_size;
+    }
+    free(block);
+    fclose(in);
+    if (fsync(fd) && errno != EINVAL && errno != ENOTSUP) die("sync MTD");
     close(fd);
 }
 
@@ -482,8 +617,9 @@ static void cmd_bcb(const char *command, const char *dev, const char *argument) 
     close(fd);
 }
 
-static int allow_device(const char *path, int *readonly_out) {
+static int allow_device(const char *path, int *readonly_out, int *boot_slot_out, int scan_only) {
     *readonly_out = 0;
+    *boot_slot_out = 0;
     int index, used = 0;
     if (sscanf(path, "/dev/mtd/mtd%d%n", &index, &used) != 1 || path[used] || index < 0) {
         fprintf(stderr, "Expected canonical /dev/mtd/mtdN\n");
@@ -495,18 +631,28 @@ static int allow_device(const char *path, int *readonly_out) {
     if (!f || !fgets(name, sizeof(name), f)) die("MTD name");
     fclose(f);
     name[strcspn(name, "\r\n")] = 0;
+    int is_boot_slot = !strcmp(name, "boot_a") || !strcmp(name, "boot_b");
+    *boot_slot_out = is_boot_slot;
+    if (!scan_only) {
 #if defined(CRUMPET_ROLLBACK_TOOL)
-    if (strcmp(name, "brhgptpl_0") && strcmp(name, "tee1") &&
-        strcmp(name, "boot_a") && strcmp(name, "boot_b") && strcmp(name, "misc")) {
-        fprintf(stderr, "Rollback I/O allowed only for bootchain, boot slots and misc\n");
+        if (strcmp(name, "brhgptpl_0") && strcmp(name, "tee1") &&
+            strcmp(name, "boot_a") && strcmp(name, "boot_b") && strcmp(name, "misc")) {
+            fprintf(stderr, "Rollback I/O allowed only for bootchain, boot slots and misc\n");
+            exit(2);
+        }
 #elif defined(CRUMPET_BOOTCHAIN_TOOL)
-    if (strcmp(name, "brhgptpl_0") && strcmp(name, "tee1") && strcmp(name, "tee2")) {
-        fprintf(stderr, "Bootchain I/O allowed only for brhgptpl_0, tee1, and read-only tee2\n");
+        if (strcmp(name, "brhgptpl_0") && strcmp(name, "tee1") && strcmp(name, "tee2") &&
+            strcmp(name, "lk_a") && strcmp(name, "lk_b") && strcmp(name, "misc") &&
+            strcmp(name, "boot_a") && strcmp(name, "boot_b")) {
+            fprintf(stderr, "Bootchain I/O allowed only for bootchain, LK, boot slots and misc\n");
+            exit(2);
+        }
 #else
-    if (strcmp(name, "boot_a") && strcmp(name, "boot_b") && strcmp(name, "misc")) {
-        fprintf(stderr, "Raw I/O allowed only for boot_a, boot_b and misc; UBI/bootloader/identity regions excluded\n");
+        if (strcmp(name, "boot_a") && strcmp(name, "boot_b") && strcmp(name, "misc")) {
+            fprintf(stderr, "Raw I/O allowed only for boot_a, boot_b and misc; UBI/bootloader/identity regions excluded\n");
+            exit(2);
+        }
 #endif
-        exit(2);
     }
     struct stat st;
     if (stat(path, &st) || !S_ISCHR(st.st_mode)) {
@@ -517,17 +663,32 @@ static int allow_device(const char *path, int *readonly_out) {
     struct mtd_info_user info;
     get_info(fd, path, &info);
     close(fd);
+    if (scan_only) {
+        if ((info.type != 4 && info.type != 8) || info.size == 0 ||
+            info.erasesize != 262144 || info.writesize != 4096 ||
+            (info.size % info.erasesize) != 0) {
+            errno = EINVAL;
+            die("unexpected Echo MT8167 NAND geometry");
+        }
+        g_max_io_size = (is_boot_slot && info.size == BOOT_SLOT_CHAINB_SIZE)
+                            ? BOOT_SLOT_PHYSICAL_SIZE
+                            : info.size;
+        *readonly_out = 1;
+        return !strcmp(name, "misc");
+    }
 #if defined(CRUMPET_ROLLBACK_TOOL)
     uint32_t expected = !strcmp(name, "brhgptpl_0") ? 262144 :
                         !strcmp(name, "tee1") ? 5242880 :
                         !strcmp(name, "misc") ? 2097152 : BOOT_SLOT_PHYSICAL_SIZE;
 #elif defined(CRUMPET_BOOTCHAIN_TOOL)
-    uint32_t expected = (!strcmp(name, "tee1") || !strcmp(name, "tee2")) ? 5242880 : 262144;
-    if (!strcmp(name, "tee2")) *readonly_out = 1;
+    uint32_t expected = (!strcmp(name, "tee1") || !strcmp(name, "tee2")) ? 5242880 :
+                        (!strcmp(name, "lk_a") || !strcmp(name, "lk_b")) ? 1572864 :
+                        !strcmp(name, "misc") ? 2097152 :
+                        is_boot_slot ? BOOT_SLOT_PHYSICAL_SIZE : 262144;
+    if (strcmp(name, "brhgptpl_0") && strcmp(name, "tee1")) *readonly_out = 1;
 #else
     uint32_t expected = !strcmp(name, "misc") ? 2097152 : BOOT_SLOT_PHYSICAL_SIZE;
 #endif
-    int is_boot_slot = !strcmp(name, "boot_a") || !strcmp(name, "boot_b");
     int size_ok = (info.size == expected) ||
                   (is_boot_slot && info.size == BOOT_SLOT_CHAINB_SIZE);
     if ((info.type != 4 && info.type != 8) || !size_ok ||
@@ -543,19 +704,21 @@ int main(int argc, char **argv) {
     if (argc < 3) usage(argv[0]);
     int lock = open("/tmp/crumpet-mtd.lock", O_CREAT | O_RDWR, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) die("another MTD operation is running");
-    int readonly = 0;
-    int misc = allow_device(argv[2], &readonly);
     const char *command = argv[1];
+    int readonly = 0, boot_slot = 0;
+    int scan_only = !strcmp(command, "badblocks");
+    int misc = allow_device(argv[2], &readonly, &boot_slot, scan_only);
     if (!strcmp(command, "bcb-status") && argc == 3 && misc) cmd_bcb(command, argv[2], NULL);
     else if ((!strcmp(command, "bcb-read") || !strcmp(command, "bcb-write") ||
-              !strcmp(command, "bcb-activate") || !strcmp(command, "bcb-success")) && argc == 4 && misc)
+              !strcmp(command, "bcb-activate") || !strcmp(command, "bcb-success")) && argc == 4 && misc && !readonly)
         cmd_bcb(command, argv[2], argv[3]);
 #ifdef CRUMPET_ROLLBACK_TOOL
     else if ((!strcmp(command, "bcb-select") || !strcmp(command, "bcb-read-page") ||
-              !strcmp(command, "bcb-write-page")) && argc == 4 && misc)
+              !strcmp(command, "bcb-write-page")) && argc == 4 && misc && !readonly)
         cmd_bcb(command, argv[2], argv[3]);
 #endif
     else if (!strcmp(command, "info") && argc == 3) cmd_info(argv[2]);
+    else if (!strcmp(command, "badblocks") && argc == 3) cmd_badblocks(argv[2]);
     else if (!strcmp(command, "check") && argc == 5) {
         int fd = open_dev(argv[2], O_RDONLY);
         struct mtd_info_user info;
@@ -567,12 +730,21 @@ int main(int argc, char **argv) {
     }
     else if (!strcmp(command, "read") && argc == 6)
         cmd_read(argv[2], parse_u64(argv[3]), parse_u64(argv[4]), argv[5]);
+    else if (!strcmp(command, "read-logical") && argc == 5)
+        cmd_read_logical(argv[2], parse_u64(argv[3]), argv[4]);
     else if (!strcmp(command, "write") && argc == 5 && !misc) {
         if (readonly) {
             fprintf(stderr, "Write refused: partition is read-only for this tool\n");
             exit(2);
         }
         cmd_write(argv[2], parse_u64(argv[3]), argv[4], 1);
+    }
+    else if (!strcmp(command, "write-logical") && argc == 4 && boot_slot) {
+        if (readonly) {
+            fprintf(stderr, "Write refused: partition is read-only for this tool\n");
+            exit(2);
+        }
+        cmd_write_logical(argv[2], argv[3]);
     }
     else usage(argv[0]);
     close(lock);

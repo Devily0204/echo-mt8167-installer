@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import shlex
+import shutil
 import struct
 import subprocess
 import zlib
@@ -58,11 +59,11 @@ def validate_boot_layout(image, extra=None):
             raise ValueError("GPT partition overlaps required range: " + name)
 
 
-def match_tee2_profiles(tee2):
+def match_tee2_profiles(tee2, *, expected_size=None):
     from firmware_profile import STOCK_REF, get_stock_profiles
-    expected_size = STOCK_REF["tee2_size"]
-    if len(tee2) != expected_size:
-        raise ValueError(f"unexpected TEE2 size: got {len(tee2):#x}, expected {expected_size:#x}")
+    target_size = STOCK_REF["tee2_size"] if expected_size is None else expected_size
+    if len(tee2) != target_size:
+        raise ValueError(f"unexpected TEE2 size: got {len(tee2):#x}, expected {target_size:#x}")
     if len(tee2) < 0x200:
         raise ValueError("TEE2 atf container exceeds partition size")
     atf_magic, atf_dsize, atf_raw_name = struct.unpack_from("<II32s", tee2, 0)
@@ -237,22 +238,18 @@ def _find_fdt_initrd_end_offset(dtb):
     return None
 
 
-def _extract_leftover_block11_serial(tee1, *, donor=None):
-    """Structurally and cryptographically verify that TEE1 block 11 holds an exact
-    256 KiB prior echo-mt8167-installer slot_loader stage (e.g. after an Amazon OTA
-    rewrote brhgptpl_0 and TEE1 blocks 0..8 back to stock while leaving block 11
-    untouched), returning the embedded DTB serial string or None if invalid.
+def _validate_block11_structure(block11):
+    """Validate structural, DTB, MEID, OEM-code, and ATAG invariants of a 256 KiB slot_loader stage.
+
+    Returns (serial_text, dtb, initrd_end_offset, oem_code, fastboot_args) or None.
     """
-    import donor_ota
     import firmware_dtb
     import lk_bootargs
-    import slot_loader
     from firmware_formats import fdt_properties
-    from firmware_profile import STOCK_REF, get_stock_profiles, select_firmware_bridge
+    from firmware_profile import STOCK_REF, get_stock_profiles
 
-    if len(tee1) != STOCK_REF["tee1_size"]:
+    if len(block11) != BLOCK or block11[0x2000:0x2008] != b"CRPNLD01":
         return None
-    block11 = tee1[11 * BLOCK:12 * BLOCK]
 
     # 1. Embedded Flattened Device Tree (0x2400..0x14000): full structural + reservation validation
     fdt_magic, fdt_size, off_struct, off_strings, off_rsv = struct.unpack_from(">5I", block11, 0x2400)
@@ -333,6 +330,27 @@ def _extract_leftover_block11_serial(tee1, *, donor=None):
             return None
         fastboot_args = raw_atags
 
+    return serial_text, dtb, initrd_end_offset, oem_code, fastboot_args
+
+
+def _extract_leftover_block11_serial(tee1, *, donor=None):
+    """Structurally and cryptographically verify that TEE1 block 11 holds an exact
+    256 KiB prior echo-mt8167-installer slot_loader stage (e.g. after an Amazon OTA
+    rewrote brhgptpl_0 and TEE1 blocks 0..8 back to stock while leaving block 11
+    untouched), returning the embedded DTB serial string or None if invalid.
+    """
+    import donor_ota
+    import slot_loader
+    from firmware_profile import STOCK_REF, get_stock_profiles, select_firmware_bridge
+
+    if len(tee1) != STOCK_REF["tee1_size"]:
+        return None
+    block11 = tee1[11 * BLOCK:12 * BLOCK]
+    parsed = _validate_block11_structure(block11)
+    if parsed is None:
+        return None
+    serial_text, dtb, initrd_end_offset, oem_code, fastboot_args = parsed
+
     # 4. Full 256 KiB exact provenance check: reconstruct the entire slot_loader stage
     # (executable code 0x0000..0x1800, guard, UART helper, CRPNLD01 frame, OPS, entry stub,
     # DTB, bridge, MEID, OEM code, ATAGs, fastboot stub, and every padding byte) via slot_loader.build.
@@ -370,14 +388,56 @@ def _extract_leftover_block11_serial(tee1, *, donor=None):
             }
             if fastboot_args is not None:
                 cfg["fastboot_args"] = fastboot_args
-            try:
-                rebuilt = slot_loader.build(firmware=cfg, uart=True,
-                                            lk_body_size=lk_body_size, lk_offset=lk_offset)
-            except (AssertionError, ValueError):
-                continue
-            if rebuilt == block11:
-                return serial_text
+            for legacy_linear in (False, True):
+                try:
+                    rebuilt = slot_loader.build(firmware=cfg, uart=True,
+                                                lk_body_size=lk_body_size, lk_offset=lk_offset,
+                                                legacy_linear=legacy_linear)
+                except (AssertionError, ValueError):
+                    continue
+                if rebuilt == block11:
+                    return serial_text
     return None
+
+
+def is_prior_patched_bootchain(
+    current, tee1, preloader, new_tee1, expected_serial, profile, *,
+    donor=None, expected_stage_offset=0x10C0000,
+):
+    """Return True iff (current, tee1) is a cryptographically verified prior-version
+    echo-mt8167-installer patch for this exact device (allowing safe in-place upgrade
+    of TEE1 block 11 and block 4 when slot_loader changes between releases).
+    """
+    if current != preloader or len(tee1) != len(new_tee1) or len(tee1) < 12 * BLOCK:
+        return False
+    # Blocks 0..3 must match our exact donor ATF + zero blocks.
+    if tee1[0:4 * BLOCK] != new_tee1[0:4 * BLOCK]:
+        return False
+    old_b4 = tee1[4 * BLOCK:5 * BLOCK]
+    new_b4 = new_tee1[4 * BLOCK:5 * BLOCK]
+    old_b11 = tee1[11 * BLOCK:12 * BLOCK]
+    new_b11 = new_tee1[11 * BLOCK:12 * BLOCK]
+    # Block 4 must match everywhere except the 32-byte block11 SHA-256 (0x11000..0x11020),
+    # and its stage pointer (0x10C38) must pin the exact physical offset of logical block 11.
+    if (old_b4[:0x10C38] != new_b4[:0x10C38]
+            or struct.unpack_from("<I", old_b4, 0x10C38)[0] != expected_stage_offset
+            or old_b4[0x10C3C:0x11000] != new_b4[0x10C3C:0x11000]
+            or old_b4[0x11020:] != new_b4[0x11020:]):
+        return False
+    if old_b4[0x11000:0x11020] != hashlib.sha256(old_b11).digest():
+        return False
+    # Pin device-specific DTB (0x2400..0x14000) and ATAGs (0x3B000..0x40000, if present)
+    # against the freshly built trusted candidate so modified DTB/ATAG content cannot pass.
+    if old_b11[0x2400:0x14000] != new_b11[0x2400:0x14000]:
+        return False
+    if old_b11[0x3B000:] != b"\xff" * (BLOCK - 0x3B000) and old_b11[0x3B000:] != new_b11[0x3B000:]:
+        return False
+    from firmware_profile import STOCK_REF
+    oem_size = STOCK_REF["oem_code_size"]
+    if sha(old_b11[0x16000:0x16000 + oem_size]) != profile["oem_code_sha256"]:
+        return False
+    # Require exact 256 KiB reconstruction of a qualified release slot_loader stage.
+    return _extract_leftover_block11_serial(tee1, donor=donor) == expected_serial
 
 
 def has_leftover_patched_tee1_block11(tee1, *, expected_serial=None, donor=None):
@@ -459,32 +519,64 @@ def extract_oem_code(current, tee1, *, allow_patched=False, profile=None):
     raise ValueError("installation requires the qualified stock preloader and TEE1")
 
 
-def button_fastboot_lk(adb, table, slots=("lk_a", "lk_b")):
+def _read_mtd_logical(adb, shell, device, size, bad_offsets, remote_tmp):
+    if not bad_offsets or shell is None:
+        return adb("exec-out", "cat", device), size
+    good_len = size - len(bad_offsets) * BLOCK
+    shell(BACKEND, "read-logical", device, good_len, remote_tmp)
+    try:
+        return adb("exec-out", "cat", remote_tmp), good_len
+    finally:
+        try:
+            shell("rm", "-f", remote_tmp)
+        except Exception:
+            pass
+
+
+def button_fastboot_lk(adb, table, slots=("lk_a", "lk_b"), *, shell=None, bad_blocks=None):
     """Pick the qualified stock LK image (lk_a preferred, else lk_b) for button Fastboot.
 
     Returns immediately when lk_a qualifies so an unreadable secondary lk_b
-    partition cannot block installation. Only full-length (0x180000) reads pass
-    qualification. If an ADB read raises CalledProcessError or TimeoutExpired on
-    lk_a, falls back to lk_b; if neither qualifies and a read failed, re-raises
-    fail-closed.
+    partition cannot block installation. Only full-length physical reads (or exact
+    logical good-block reads when bad blocks exist in LK) pass qualification. If
+    an ADB read raises CalledProcessError or TimeoutExpired on lk_a, falls back
+    to lk_b; if neither qualifies and a read failed, re-raises fail-closed.
     """
     import lk_profiles
+    from backup_device import scan_partition_bad_blocks
     from firmware_formats import mtd_partition
     read_errors = []
+    bad_blocks = bad_blocks if bad_blocks is not None else {}
     for slot in slots:
         offset = lk_profiles.LK_PARTITION_OFFSETS[slot]
         try:
             device = mtd_partition(table, slot, lk_profiles.LK_PARTITION_SIZE)
         except ValueError:
             continue
+        bb = bad_blocks.get(slot)
+        if bb is None and shell is not None:
+            try:
+                bb, _ = scan_partition_bad_blocks(
+                    lambda cmd: shell(*shlex.split(cmd)), BACKEND, device,
+                    lk_profiles.LK_PARTITION_SIZE, slot,
+                )
+                bad_blocks[slot] = bb
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as exc:
+                read_errors.append((slot, exc))
+                continue
+        bad_offs = bb["offsets"] if bb else []
+        if bad_offs and len(bad_offs) * BLOCK >= lk_profiles.LK_PARTITION_SIZE:
+            continue
         try:
-            image = adb("exec-out", "cat", device)
+            image, expected_len = _read_mtd_logical(
+                adb, shell, device, lk_profiles.LK_PARTITION_SIZE, bad_offs, f"/tmp/crumpet-bc-{slot}.bin"
+            )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             read_errors.append((slot, exc))
             continue
-        if len(image) != lk_profiles.LK_PARTITION_SIZE:
+        if len(image) != expected_len:
             continue
-        profile = lk_profiles.find_profile_for_lk(image, "crumpet", require_full_partition=True)
+        profile = lk_profiles.find_profile_for_lk(image, "crumpet", expected_size=expected_len)
         if profile is not None:
             return slot, offset, profile, image
     if read_errors:
@@ -537,6 +629,7 @@ def apply_regions(plan, write, read, event, verify_final=lambda: None, prepare=N
 
 def install(args):
     import donor_ota
+    from backup_device import scan_partition_bad_blocks
     from device_data import collect, load_device_data, DUMMY_MEID
     from firmware_profile import DEFAULT_DONOR_CACHE, REQUIRED_PARTITIONS, STOCK_REF
     from firmware_formats import mtd_partition
@@ -575,18 +668,40 @@ def install(args):
     table = adb("shell", "cat /proc/mtd").decode()
     devices = {name: mtd_partition(table, name, size)
                for name, (_, size) in REQUIRED_PARTITIONS.items()}
+
+    # Preflight bad-block scan across all boot-relevant partitions before any writes.
+    min_good_blocks = {"brhgptpl_0": 1, "tee1": 12, "tee2": 10, "misc": 2, "boot_a": 1, "boot_b": 1}
+    bad_blocks: dict[str, dict] = {}
+    good_offsets: dict[str, list[int]] = {}
+    shell_str = lambda cmd: shell(*shlex.split(cmd))
+    for name, need in min_good_blocks.items():
+        size = REQUIRED_PARTITIONS[name][1]
+        bad_blocks[name], good_offsets[name] = scan_partition_bad_blocks(
+            shell_str, BACKEND, devices[name], size, name,
+            min_good=need, allow_bad=(name != "brhgptpl_0"),
+        )
+
+    def read_logical_partition(name):
+        device, size = devices[name], REQUIRED_PARTITIONS[name][1]
+        logical, expected_len = _read_mtd_logical(
+            adb, shell, device, size, bad_blocks[name]["offsets"], f"/tmp/crumpet-bc-{name}.bin"
+        )
+        if len(logical) != expected_len:
+            raise ValueError("short NAND backup")
+        return logical, (logical if len(logical) == size else logical.ljust(size, b"\xff"))
+
     backups = {}
+    logical_raw = {}
     for name in ("brhgptpl_0", "tee1", "tee2"):
         device, size = devices[name], REQUIRED_PARTITIONS[name][1]
         info = shell(BACKEND, "info", device).decode()
         if not all(re.search(r"\b" + key + "=" + str(value) + r"\b", info)
                    for key, value in (("size", size), ("erasesize", BLOCK), ("writesize", 4096))):
             raise ValueError("unexpected NAND geometry")
-        image = adb("exec-out", "cat", device)
-        if len(image) != size:
-            raise ValueError("short NAND backup")
-        (work / f"original-{name}.bin").write_bytes(image)
-        backups[name] = image
+        raw_good, padded = read_logical_partition(name)
+        (work / f"original-{name}.bin").write_bytes(raw_good)
+        logical_raw[name] = raw_good
+        backups[name] = padded
     ensure = bool(getattr(args, "ensure", False))
     stock_profile, tee2_report = select_stock_profile(
         backups["brhgptpl_0"], backups["tee1"], backups["tee2"],
@@ -611,23 +726,27 @@ def install(args):
                                  donor=donor_preloader, allow_patched=ensure, profile=stock_profile)
     oem_code = extract_oem_code(backups["brhgptpl_0"], backups["tee1"],
                                 allow_patched=ensure, profile=stock_profile)
+    stage_offset = REQUIRED_PARTITIONS["tee1"][0] + good_offsets["tee1"][11]
     if getattr(args, "button_fastboot", False):
         from lk_bootargs import prepare
         if "preloader_atags" not in data:
             raise ValueError("original ATAG capture missing; start RAM recovery with the updated Fastboot bundle")
         fastboot_args = prepare(data["preloader_atags"])
         validate_boot_layout(backups["brhgptpl_0"])
-        slot, lk_offset, lk_profile, lk = button_fastboot_lk(adb, table)
+        slot, lk_offset, lk_profile, lk = button_fastboot_lk(
+            adb, table, shell=shell, bad_blocks=bad_blocks
+        )
         (work / f"original-{slot}.bin").write_bytes(lk)
-        def build_for_lk(offset, profile):
+        def build_for_lk(offset, profile, out_dir=None):
+            dest = out_dir if out_dir is not None else work / "firmware"
             built = write_candidate(
-                work / "firmware", data, tee1=backups["tee1"], fastboot_args=fastboot_args,
+                dest, data, tee1=backups["tee1"], fastboot_args=fastboot_args,
                 donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
                 donor_dir=getattr(args, "donor_dir", None),
                 tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
-                lk_body_size=profile.body_size, lk_offset=offset,
+                lk_body_size=profile.body_size, lk_offset=offset, stage_offset=stage_offset,
             )
-            return built, (work / "firmware/tee1_firmware_candidate.bin").read_bytes()
+            return built, (dest / "tee1_firmware_candidate.bin").read_bytes()
         manifest, new_tee1 = build_for_lk(lk_offset, lk_profile)
         if (
             not stock
@@ -636,50 +755,81 @@ def install(args):
             and (backups["brhgptpl_0"], backups["tee1"]) != (preloader, new_tee1)
         ):
             try:
-                alt_slot, alt_offset, alt_profile, alt_lk = button_fastboot_lk(adb, table, slots=("lk_b",))
+                alt_slot, alt_offset, alt_profile, alt_lk = button_fastboot_lk(
+                    adb, table, slots=("lk_b",), shell=shell, bad_blocks=bad_blocks
+                )
             except (RuntimeError, ValueError):
                 alt_slot = None
             if alt_slot is not None:
-                alt_manifest, alt_tee1 = build_for_lk(alt_offset, alt_profile)
+                alt_dir = work / "firmware-alt"
+                alt_manifest, alt_tee1 = build_for_lk(alt_offset, alt_profile, out_dir=alt_dir)
                 if (backups["brhgptpl_0"], backups["tee1"]) == (preloader, alt_tee1):
+                    shutil.rmtree(work / "firmware")
+                    alt_dir.rename(work / "firmware")
                     slot, lk_offset, lk_profile, lk = alt_slot, alt_offset, alt_profile, alt_lk
                     manifest, new_tee1 = alt_manifest, alt_tee1
                     (work / f"original-{slot}.bin").write_bytes(lk)
+                else:
+                    shutil.rmtree(alt_dir, ignore_errors=True)
     else:
         manifest = write_candidate(
             work / "firmware", data, tee1=backups["tee1"],
             donor_preloader=donor_preloader, donor_atf=donor_atf, oem_code=oem_code,
             donor_dir=getattr(args, "donor_dir", None),
             tee2_atf_size=stock_profile["tee2_atf_size"], tee2_tee_size=stock_profile["tee2_tee_size"],
+            stage_offset=stage_offset,
         )
         new_tee1 = (work / "firmware/tee1_firmware_candidate.bin").read_bytes()
-    state = (
-        "stock-after-ota"
-        if post_ota_leftover
-        else bootchain_status((backups["brhgptpl_0"], backups["tee1"]), stock, (preloader, new_tee1))
-    )
+    if post_ota_leftover:
+        old_b11 = backups["tee1"][11 * BLOCK:12 * BLOCK]
+        new_b11 = new_tee1[11 * BLOCK:12 * BLOCK]
+        if (old_b11[0x2400:0x14000] != new_b11[0x2400:0x14000]
+                or (old_b11[0x3B000:] != b"\xff" * (BLOCK - 0x3B000)
+                    and old_b11[0x3B000:] != new_b11[0x3B000:])):
+            raise ValueError(
+                "leftover TEE1 block 11 DTB or ATAG data does not match this unit's trusted firmware; refusing writes"
+            )
+        state = "stock-after-ota"
+    elif (ensure and not stock
+          and (backups["brhgptpl_0"], backups["tee1"]) != (preloader, new_tee1)
+          and is_prior_patched_bootchain(
+              backups["brhgptpl_0"], backups["tee1"], preloader, new_tee1,
+              data["serial"], stock_profile,
+              donor=donor_preloader, expected_stage_offset=stage_offset,
+          )):
+        state = "upgrade-installed"
+        event("upgrade-bootchain", profile=stock_profile["name"])
+    else:
+        state = bootchain_status((backups["brhgptpl_0"], backups["tee1"]), stock, (preloader, new_tee1))
+    bad_block_summary = {n: bb["offsets"] for n, bb in bad_blocks.items() if bb["bad"] > 0}
     if state == "already-installed":
         if adb("exec-out", "cat", devices["idme_nand"]) != data["idme"]:
             raise ValueError("device identity changed")
-        (work / "install-plan.json").write_text(json.dumps(dict(
+        plan_doc = dict(
             device_serial=data["serial"], idme_sha256=sha(data["idme"]),
             bootchain_state=state, dummy_meid=True, firmware=manifest,
             **tee2_report,
-            regions=[], ubi_writes=0, efuse_writes=0, boot_image_writes=0), indent=2) + "\n")
+            regions=[], ubi_writes=0, efuse_writes=0, boot_image_writes=0)
+        if bad_block_summary:
+            plan_doc["bad_blocks"] = bad_block_summary
+        (work / "install-plan.json").write_text(json.dumps(plan_doc, indent=2) + "\n")
         event("already-installed", execute=args.execute, writes=0)
         return
     plan = []
     for name, block in [("tee1", n) for n in (11, 4, 3, 2, 1, 0)] + [("brhgptpl_0", 0)]:
-        offset = block * BLOCK
-        new = preloader if name == "brhgptpl_0" else new_tee1[offset:offset + BLOCK]
-        old = backups[name][offset:offset + BLOCK]
+        logical_offset = block * BLOCK
+        phys_offset = 0 if name == "brhgptpl_0" else good_offsets["tee1"][block]
+        new = preloader if name == "brhgptpl_0" else new_tee1[logical_offset:logical_offset + BLOCK]
+        old = backups[name][logical_offset:logical_offset + BLOCK]
         if len(new) != BLOCK:
             raise ValueError("wrong candidate block length")
         if new == old:
             continue
         item = dict(name=f"{name}-block{block}", device=devices[name],
-                    offset=offset, new=new, old=old)
-        shell(BACKEND, "check", item["device"], offset, BLOCK)
+                    offset=phys_offset, new=new, old=old)
+        if name == "tee1" and phys_offset != logical_offset:
+            item["logical_block"] = block
+        shell(BACKEND, "check", item["device"], phys_offset, BLOCK)
         for kind in ("new", "old"):
             (work / f'{item["name"]}-{kind}.bin').write_bytes(item[kind])
         plan.append(item)
@@ -689,14 +839,17 @@ def install(args):
                   regions=[{k: v for k, v in item.items() if k not in ("new", "old")} |
                            dict(new_sha256=sha(item["new"]), old_sha256=sha(item["old"])) for item in plan],
                   ubi_writes=0, efuse_writes=0, boot_image_writes=0)
+    if bad_block_summary:
+        report["bad_blocks"] = bad_block_summary
     (work / "install-plan.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     event("plan-ready", path=str(work / "install-plan.json"), execute=args.execute)
     if not args.execute:
         return
     if adb("exec-out", "cat", devices["idme_nand"]) != data["idme"]:
         raise ValueError("device identity changed")
-    for name, original in backups.items():
-        if adb("exec-out", "cat", devices[name]) != original:
+    for name in ("brhgptpl_0", "tee1", "tee2"):
+        cur_raw, _ = read_logical_partition(name)
+        if cur_raw != logical_raw[name]:
             raise ValueError("source NAND changed while preparing plan")
 
     remote_write = "/tmp/crumpet-bootchain-install.bin"
@@ -719,14 +872,17 @@ def install(args):
         shell(BACKEND, "read", item["device"], item["offset"], BLOCK, remote)
         return adb("exec-out", "cat", remote)
 
-    expected = bytearray(backups["tee1"])
+    expected = bytearray(logical_raw["tee1"])
+    phys_to_logical = {off: idx * BLOCK for idx, off in enumerate(good_offsets["tee1"])}
     for item in plan:
         if item["device"] == devices["tee1"]:
-            expected[item["offset"]:item["offset"] + BLOCK] = item["new"]
+            log_off = phys_to_logical[item["offset"]]
+            expected[log_off:log_off + BLOCK] = item["new"]
 
     def verify_final():
-        if (adb("exec-out", "cat", devices["brhgptpl_0"]) != preloader
-                or adb("exec-out", "cat", devices["tee1"]) != expected):
+        cur_boot0, _ = read_logical_partition("brhgptpl_0")
+        cur_tee1, _ = read_logical_partition("tee1")
+        if cur_boot0 != preloader or cur_tee1 != expected:
             raise RuntimeError("full partition readback mismatch")
 
     on_before_write = getattr(args, "on_before_write", None)

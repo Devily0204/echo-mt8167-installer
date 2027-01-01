@@ -11,9 +11,24 @@ case "$head8" in
     SANBOOT!|SANIDME!|SANTEE1!)
         echo "Refusing to flash sanitized privacy backup image" >&2; exit 1 ;;
 esac
-if dd if="$image" bs=4096 count=1 2>/dev/null | grep -q "ECHO_PRIVACY_SANITIZED_DO_NOT_FLASH"; then
+# Also catch shifted SANBOOT!/SANIDME!/SANTEE1! headers after leading 0xFF-wiped bad blocks,
+# plus any embedded privacy marker anywhere in the image.
+if grep -qa "ECHO_PRIVACY_SANITIZED_DO_NOT_FLASH" "$image"; then
     echo "Refusing to flash sanitized privacy backup image" >&2; exit 1
 fi
+blk=0
+img_bytes=$(wc -c < "$image")
+while [ $((blk * 262144)) -lt "$img_bytes" ]; do
+    bhead=$(dd if="$image" bs=262144 skip="$blk" count=1 2>/dev/null | dd bs=8 count=1 2>/dev/null || true)
+    case "$bhead" in
+        SANBOOT!|SANIDME!|SANTEE1!)
+            echo "Refusing to flash sanitized privacy backup image" >&2; exit 1 ;;
+    esac
+    if dd if="$image" bs=262144 skip="$blk" count=1 2>/dev/null | dd bs=4096 count=1 2>/dev/null | tr -d '\377' | grep -q .; then
+        break
+    fi
+    blk=$((blk + 1))
+done
 mode=${3:-}
 if [ "$mode" = --raw ]; then
     case "$target" in boot_a|boot_b|system_a|system_b) ;; *) exit 2 ;; esac
@@ -46,7 +61,7 @@ case "$target" in
         [ "$bytes" -ge 2048 ] && [ "$bytes" -le 15990784 ] || exit 1
         device=$(readlink -f "${root}/dev/crumpet/mtd/${target}")
         [ "$(cat "${root}/sys/class/mtd/${device##*/}/name")" = "$target" ] || { echo "MTD alias points to another partition" >&2; exit 1; }
-        "${root}/sbin/crumpet-mtd" write "$device" 0 "$image"
+        "${root}/sbin/crumpet-mtd" write-logical "$device" "$image"
         ;;
     *)
         device=$(readlink -f "${root}/dev/crumpet/ubi/${target}")

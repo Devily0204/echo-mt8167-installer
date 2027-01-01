@@ -353,9 +353,11 @@ class BootchainChecks(unittest.TestCase):
                             if line == "cat /proc/mtd":
                                 return SimpleNamespace(stdout=table.encode())
                             parts = line.split()
-                            if parts[1] == "info":
+                            if parts[1] in {"info", "badblocks"}:
                                 size = next(s for n, (_, s) in REQUIRED_PARTITIONS.items() if devices[n] == parts[2])
-                                return SimpleNamespace(stdout=f"size={size} erasesize=262144 writesize=4096\n".encode())
+                                text = (f"size={size} erasesize=262144 writesize=4096\n"
+                                        if parts[1] == "info" else f"blocks={size // BLOCK} bad=0 offsets=none\n")
+                                return SimpleNamespace(stdout=text.encode())
                             if parts[1] == "check":
                                 return SimpleNamespace(stdout=b"")
                             if parts[1] == "write":

@@ -52,22 +52,51 @@ PRIVACY_SENTINEL_TEXT = (
 
 
 def _file_has_sanitized_marker(path: Path) -> bool:
-    """Return True if a file's head or tail contains a privacy-sanitized binary marker."""
+    """Return True if a file's head, tail, or first non-erased 256-KiB block contains a privacy-sanitized marker."""
+    def _has_marker(blob: bytes) -> bool:
+        if blob[:8] in (SANBOOT_MAGIC, b"SANIDME!", b"SANTEE1!"):
+            return True
+        return PRIVACY_SANITIZED_MARKER in blob or b"<REDACTED_HOST_ADB_PUB>" in blob
+
     try:
         size = path.stat().st_size
         with path.open("rb") as fh:
             head = fh.read(4096)
+            if _has_marker(head):
+                return True
             tail = b""
             if size > 4096:
                 fh.seek(max(0, size - 4096))
                 tail = fh.read(4096)
+                if _has_marker(tail):
+                    return True
+            # When leading bad blocks were wiped to 0xFF, SANBOOT! / marker shifts to the first good block.
+            if size >= MTD_READ_BLOCK and head == b"\xff" * 4096:
+                off = MTD_READ_BLOCK
+                while off < size:
+                    fh.seek(off)
+                    blk_head = fh.read(4096)
+                    if blk_head != b"\xff" * len(blk_head):
+                        if _has_marker(blk_head):
+                            return True
+                        break
+                    off += MTD_READ_BLOCK
+            # When trailing bad blocks were wiped to 0xFF, a logical tail marker (e.g. sanitized TEE1)
+            # shifts backward into the tail of the last non-erased 256-KiB block.
+            if size >= MTD_READ_BLOCK and tail == b"\xff" * 4096:
+                end = (size // MTD_READ_BLOCK) * MTD_READ_BLOCK
+                if end == size:
+                    end -= MTD_READ_BLOCK
+                while end >= 4096:
+                    fh.seek(end - 4096)
+                    blk_tail = fh.read(4096)
+                    if blk_tail != b"\xff" * len(blk_tail):
+                        if _has_marker(blk_tail):
+                            return True
+                        break
+                    end -= MTD_READ_BLOCK
     except OSError:
         return False
-    if head.startswith(SANBOOT_MAGIC):
-        return True
-    for blob in (head, tail):
-        if PRIVACY_SANITIZED_MARKER in blob or b"<REDACTED_HOST_ADB_PUB>" in blob:
-            return True
     return False
 
 
@@ -120,6 +149,136 @@ def assert_restorable_backup(path: Path) -> None:
 
 def capture(adb, *parts):
     return subprocess.run(adb + list(parts), check=True, capture_output=True, timeout=900).stdout
+
+
+def parse_badblocks_output(text, block_size=MTD_READ_BLOCK):
+    match = re.search(r"\bblocks=(\d+)\s+bad=(\d+)\s+offsets=(\S+)", text or "")
+    if not match:
+        raise ValueError(f"Invalid badblocks output: {(text or '').strip()!r}")
+    total_blocks = int(match.group(1))
+    bad_count = int(match.group(2))
+    raw_offsets = match.group(3)
+    if total_blocks <= 0 or bad_count < 0 or bad_count > total_blocks:
+        raise ValueError(f"Invalid badblocks counts: blocks={total_blocks} bad={bad_count}")
+    if raw_offsets == "none":
+        offsets = []
+    else:
+        offsets = [int(tok, 0) for tok in raw_offsets.split(",")]
+    if len(offsets) != bad_count or len(set(offsets)) != len(offsets):
+        raise ValueError(f"Inconsistent badblocks offsets: count={bad_count} offsets={offsets!r}")
+    limit = total_blocks * block_size
+    if any(off < 0 or off >= limit or off % block_size != 0 for off in offsets):
+        raise ValueError(f"Unaligned or out-of-range badblocks offsets: {offsets!r}")
+    offsets.sort()
+    return {"blocks": total_blocks, "bad": bad_count, "offsets": offsets}
+
+
+def parse_sysfs_bad_blocks(sysfs_text):
+    match = re.search(r"(?m)^bad_blocks=(\d+)\s*$", sysfs_text or "")
+    return int(match.group(1)) if match else None
+
+
+def query_bad_blocks(shell_fn, helper, device, block_size=MTD_READ_BLOCK):
+    output = shell_fn(f"{shlex.quote(helper)} badblocks {shlex.quote(device)}")
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    return parse_badblocks_output(output, block_size=block_size)
+
+
+def scan_partition_bad_blocks(shell_fn, helper, device, size, name, *,
+                              min_good=0, allow_bad=True, block_size=MTD_READ_BLOCK):
+    bb = query_bad_blocks(shell_fn, helper, device, block_size=block_size)
+    if bb["blocks"] * block_size != size:
+        raise ValueError(f"Unexpected NAND block count for {name}: {bb['blocks']}")
+    good = good_block_offsets(size, bb["offsets"], block_size=block_size)
+    if not allow_bad and bb["bad"] > 0:
+        raise ValueError(f"{name} has a NAND bad block; refusing writes")
+    if len(good) < min_good:
+        raise ValueError(
+            f"{name} has only {len(good)} good block(s) ({bb['bad']} bad); "
+            f"need at least {min_good} good blocks; refusing writes"
+        )
+    return bb, good
+
+
+def assert_live_bad_blocks(shell_fn, helper, device, size, expected_offsets, name, block_size=MTD_READ_BLOCK):
+    live = query_bad_blocks(shell_fn, helper, device, block_size=block_size)
+    if live["blocks"] * block_size != size or live["offsets"] != expected_offsets:
+        raise ValueError(
+            f"Live NAND bad-block map changed for {name}: "
+            f"expected={expected_offsets!r}, live={live['offsets']!r}; refusing unsafe rollback writes"
+        )
+
+
+def good_block_offsets(total_size, bad_offsets, block_size=MTD_READ_BLOCK):
+    if total_size <= 0 or total_size % block_size != 0:
+        raise ValueError(f"Partition size {total_size} is not a positive multiple of {block_size}")
+    bad_set = set(bad_offsets)
+    for off in bad_set:
+        if off < 0 or off >= total_size or off % block_size != 0:
+            raise ValueError(f"Invalid bad-block offset {off:#x} for partition size {total_size:#x}")
+    return [off for off in range(0, total_size, block_size) if off not in bad_set]
+
+
+def strip_bad_blocks(raw, bad_offsets, block_size=MTD_READ_BLOCK):
+    if not bad_offsets:
+        return raw
+    good = good_block_offsets(len(raw), bad_offsets, block_size=block_size)
+    return b"".join(raw[off:off + block_size] for off in good)
+
+
+def reinsert_wiped_bad_blocks(logical, total_size, bad_offsets, block_size=MTD_READ_BLOCK):
+    if not bad_offsets:
+        return logical
+    good = good_block_offsets(total_size, bad_offsets, block_size=block_size)
+    if len(logical) != len(good) * block_size:
+        raise ValueError(f"Logical length {len(logical)} does not match {len(good)} good blocks")
+    bad_set = set(bad_offsets)
+    out = bytearray(b"\xff" * total_size)
+    pos = 0
+    for off in range(0, total_size, block_size):
+        if off not in bad_set:
+            out[off:off + block_size] = logical[pos:pos + block_size]
+            pos += block_size
+    return bytes(out)
+
+
+def copy_partition_logical(adb, shell_fn, helper, device, size, bad_offsets, destination, remote_tmp):
+    if not bad_offsets:
+        return copy_partition(adb, device, size, destination)
+    good_size = len(good_block_offsets(size, bad_offsets)) * MTD_READ_BLOCK
+    if good_size <= 0:
+        raise ValueError(f"Partition {device} has no good blocks")
+    partial = destination.with_suffix(destination.suffix + ".partial")
+    remote_verify = remote_tmp + ".verify"
+    try:
+        shell_fn(f"{shlex.quote(helper)} read-logical {shlex.quote(device)} {good_size} {shlex.quote(remote_tmp)}")
+        with partial.open("xb") as output:
+            subprocess.run(adb + ["exec-out", "cat", remote_tmp], stdout=output,
+                           stderr=subprocess.PIPE, check=True, timeout=900)
+        if partial.stat().st_size != good_size:
+            raise ValueError(f"Short logical NAND read from {device}")
+        digest = hashlib.sha256()
+        with partial.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        # Independent second NAND read to detect read disturbance or transport corruption.
+        shell_fn(f"{shlex.quote(helper)} read-logical {shlex.quote(device)} {good_size} {shlex.quote(remote_verify)}")
+        expected = shell_fn("sha256sum " + shlex.quote(remote_verify))
+        if isinstance(expected, bytes):
+            expected = expected.decode("utf-8", "replace")
+        parts = expected.split()
+        if not parts or parts[0] != digest.hexdigest():
+            raise ValueError(f"Independent logical NAND read differs for {device}")
+        partial.replace(destination)
+        return digest.hexdigest()
+    finally:
+        partial.unlink(missing_ok=True)
+        for path in (remote_tmp, remote_verify):
+            try:
+                shell_fn("rm -f " + shlex.quote(path))
+            except Exception:
+                pass
 
 
 def partitions(table):
@@ -337,6 +496,27 @@ def backup(args):
                     label = re.sub(r"[^A-Za-z0-9_.-]", "_", item["name"])
                     filename = f'mtd{item["index"]}-{label}.bin'
                     part_sanitized = False
+                    part_bad_blocks_wiped = False
+                    sysfs = f'/sys/class/mtd/mtd{item["index"]}'
+                    geometry = capture(adb, "exec-out", f'for n in size erasesize writesize oobsize bad_blocks ecc_failures corrected_bits bbtblocks; do if [ -r {sysfs}/$n ]; then echo "$n=$(cat {sysfs}/$n)"; fi; done').decode()
+                    sysfs_bad = parse_sysfs_bad_blocks(geometry)
+                    bad_offsets = None
+                    helper_bad = None
+                    bad_blocks_conflict = False
+                    try:
+                        bb = parse_badblocks_output(
+                            capture(adb, "exec-out", f"/sbin/crumpet-mtd badblocks {shlex.quote(device)}").decode("utf-8", "replace"),
+                            block_size=item["erase_size"],
+                        )
+                        if bb["blocks"] * item["erase_size"] == item["size"]:
+                            bad_offsets = bb["offsets"]
+                            helper_bad = len(bad_offsets)
+                    except (subprocess.SubprocessError, ValueError):
+                        if sysfs_bad == 0:
+                            bad_offsets = []
+                    if bad_offsets is not None and sysfs_bad is not None and len(bad_offsets) != sysfs_bad:
+                        bad_offsets = None
+                        bad_blocks_conflict = True
                     if privacy and item["name"] == "idme_nand":
                         if not idme_ok:
                             report["excluded_partitions"].append("idme_nand")
@@ -348,7 +528,7 @@ def backup(args):
                         report["sanitized_partitions"].append("idme_nand")
                         print(f'Backed up sanitized {item["name"]}: {len(sanitized_idme)} bytes', flush=True)
                     elif privacy and item["name"] in ("tee1", "boot_a", "boot_b"):
-                        if not idme_ok:
+                        if not idme_ok or bad_offsets is None:
                             report["excluded_partitions"].append(item["name"])
                             continue
                         print(f'Backing up {item["name"]}: {item["size"]} bytes', flush=True)
@@ -360,30 +540,61 @@ def backup(args):
                         finally:
                             staged_raw.unlink(missing_ok=True)
                             staged_raw.with_suffix(staged_raw.suffix + ".partial").unlink(missing_ok=True)
+                        stripped = bool(bad_offsets)
+                        san_input = strip_bad_blocks(raw_bytes, bad_offsets, block_size=item["erase_size"]) if stripped else raw_bytes
                         if item["name"] == "tee1":
-                            san_bytes, ok, was_mod = sanitize_tee1_bytes(raw_bytes, idme_secrets)
+                            san_bytes, ok, was_mod = sanitize_tee1_bytes(san_input, idme_secrets)
                         else:
-                            san_bytes, ok, was_mod = sanitize_boot_image_bytes(raw_bytes, idme_secrets)
+                            san_bytes, ok, was_mod = sanitize_boot_image_bytes(
+                                san_input, idme_secrets, require_recognized=True
+                            )
                         if not ok:
                             report["excluded_partitions"].append(item["name"])
                             continue
-                        if was_mod:
-                            filename = f'mtd{item["index"]}-{label}.sanitized.bin'
-                            (work_out / filename).write_bytes(san_bytes)
-                            digest = hashlib.sha256(san_bytes).hexdigest()
-                            part_sanitized = True
-                            report["sanitized_partitions"].append(item["name"])
+                        if was_mod or stripped:
+                            if was_mod:
+                                filename = f'mtd{item["index"]}-{label}.sanitized.bin'
+                                part_sanitized = True
+                                report["sanitized_partitions"].append(item["name"])
+                            published = (
+                                reinsert_wiped_bad_blocks(san_bytes, item["size"], bad_offsets, block_size=item["erase_size"])
+                                if stripped else san_bytes
+                            )
+                            part_bad_blocks_wiped = stripped
+                            (work_out / filename).write_bytes(published)
+                            digest = hashlib.sha256(published).hexdigest()
                         else:
                             (work_out / filename).write_bytes(raw_bytes)
                     else:
+                        if privacy and bad_offsets is None:
+                            report["excluded_partitions"].append(item["name"])
+                            continue
                         print(f'Backing up {item["name"]}: {item["size"]} bytes', flush=True)
                         raw_dest = work_out / filename
                         digest = copy_partition(adb, device, item["size"], raw_dest)
-                    sysfs = f'/sys/class/mtd/mtd{item["index"]}'
-                    geometry = capture(adb, "exec-out", f'for n in size erasesize writesize oobsize bad_blocks ecc_failures corrected_bits bbtblocks; do if [ -r {sysfs}/$n ]; then echo "$n=$(cat {sysfs}/$n)"; fi; done').decode()
+                        if privacy and bad_offsets:
+                            raw_bytes = raw_dest.read_bytes()
+                            wiped = reinsert_wiped_bad_blocks(
+                                strip_bad_blocks(raw_bytes, bad_offsets, block_size=item["erase_size"]),
+                                item["size"], bad_offsets, block_size=item["erase_size"],
+                            )
+                            raw_dest.write_bytes(wiped)
+                            digest = hashlib.sha256(wiped).hexdigest()
+                            part_bad_blocks_wiped = True
                     entry_meta = dict(item, file=filename, sha256=digest, sysfs=geometry)
+                    if bad_blocks_conflict:
+                        entry_meta["bad_blocks_conflict"] = True
+                        entry_meta["helper_bad_blocks"] = helper_bad
+                        entry_meta["sysfs_bad_blocks"] = sysfs_bad
+                    elif bad_offsets is not None:
+                        entry_meta["bad_blocks"] = len(bad_offsets)
+                        entry_meta["bad_block_offsets"] = bad_offsets
+                    elif sysfs_bad is not None:
+                        entry_meta["bad_blocks"] = sysfs_bad
                     if part_sanitized:
                         entry_meta["sanitized"] = True
+                    if part_bad_blocks_wiped:
+                        entry_meta["bad_blocks_wiped"] = True
                     report["partitions"].append(entry_meta)
                     print(f'Verified {item["name"]}', flush=True)
                 if capture(adb, "exec-out", "cat /proc/mtd").decode() != table:

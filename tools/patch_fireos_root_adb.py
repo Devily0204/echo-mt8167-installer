@@ -18,7 +18,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, Tuple
 
-from backup_device import capture, copy_partition, partitions, storage_mounts
+from backup_device import (
+    assert_live_bad_blocks,
+    capture,
+    copy_partition,
+    copy_partition_logical,
+    partitions,
+    scan_partition_bad_blocks,
+    storage_mounts,
+)
 import build_echo_fastboot as boot_util
 from device_report import (
     BIN_COMPACT_MAC_RE,
@@ -1216,22 +1224,30 @@ def _write_mtd_blocks(
     bind_fn,
     event_fn,
     limited: bool = False,
+    physical_offsets: Optional[list[int]] = None,
+    use_logical: bool = False,
 ) -> list[int]:
     if len(new_data) % BLOCK != 0:
         raise ValueError("MTD image size must be an exact multiple of 256 KiB")
     if old_data is not None and len(old_data) != len(new_data):
         raise ValueError("MTD old/new sizes differ")
+    block_count = len(new_data) // BLOCK
+    offsets = list(range(0, len(new_data), BLOCK)) if physical_offsets is None else list(physical_offsets)
+    if len(offsets) != block_count:
+        raise ValueError("Physical block offset count differs from MTD data blocks")
+    has_bad_skips = use_logical or (offsets != list(range(0, len(new_data), BLOCK)))
     remote_blk = f"{remote_dir}/block.bin"
     written_offsets: list[int] = []
-    for offset in range(0, len(new_data), BLOCK):
-        new_blk = new_data[offset:offset + BLOCK]
+    for idx, phys_offset in enumerate(offsets):
+        logical_offset = idx * BLOCK
+        new_blk = new_data[logical_offset:logical_offset + BLOCK]
         blk_sha = sha(new_blk)
         if old_data is not None:
-            if old_data[offset:offset + BLOCK] == new_blk:
+            if old_data[logical_offset:logical_offset + BLOCK] == new_blk:
                 continue
         else:
             try:
-                sess.shell(f"{helper_remote} read {mtd_dev} {offset} {BLOCK} {remote_blk}.rb")
+                sess.shell(f"{helper_remote} read {mtd_dev} {phys_offset} {BLOCK} {remote_blk}.rb")
                 if sess.shell("sha256sum " + shlex.quote(remote_blk + ".rb")).split()[0] == blk_sha:
                     continue
             except subprocess.SubprocessError:
@@ -1239,14 +1255,18 @@ def _write_mtd_blocks(
         bind_fn()
         _write_block_scratch(block_scratch, new_blk)
         _upload_verified(sess, block_scratch, remote_blk, blk_sha)
-        written_offsets.append(offset)
-        sess.shell(f"{helper_remote} write {mtd_dev} {offset} {remote_blk}")
-        sess.shell(f"{helper_remote} read {mtd_dev} {offset} {BLOCK} {remote_blk}.rb")
+        written_offsets.append(phys_offset)
+        sess.shell(f"{helper_remote} write {mtd_dev} {phys_offset} {remote_blk}")
+        sess.shell(f"{helper_remote} read {mtd_dev} {phys_offset} {BLOCK} {remote_blk}.rb")
         rb_sha = sess.shell("sha256sum " + shlex.quote(remote_blk + ".rb")).split()[0]
         if rb_sha != blk_sha:
-            raise RuntimeError(f"Readback mismatch on {mtd_dev} at offset 0x{offset:x}")
+            raise RuntimeError(f"Readback mismatch on {mtd_dev} at offset 0x{phys_offset:x}")
     full_sha = sha(new_data)
-    if limited:
+    if has_bad_skips:
+        full_remote = f"{remote_dir}/full-readback.bin"
+        sess.shell(f"{helper_remote} read-logical {mtd_dev} {len(new_data)} {full_remote}")
+        got_full = sess.shell("sha256sum " + shlex.quote(full_remote)).split()[0]
+    elif limited:
         full_remote = f"{remote_dir}/full-readback.bin"
         sess.shell(f"{helper_remote} read {mtd_dev} 0 {len(new_data)} {full_remote}")
         got_full = sess.shell("sha256sum " + shlex.quote(full_remote)).split()[0]
@@ -1362,8 +1382,37 @@ def install_live(args: argparse.Namespace) -> None:
         if boot_entry["erase_size"] != BLOCK or boot_entry["size"] != BOOT_MAX_SIZE:
             raise ValueError(f"Unexpected boot_{target} geometry: {boot_entry}")
         boot_dev = f"/dev/mtd/mtd{boot_entry['index']}"
+        mtd_helper_remote = f"{remote_dir}/crumpet-rollback-mtd"
+        if args.execute:
+            tool_hashes = json.loads((ROLLBACK_DIR / "tools.json").read_text(encoding="utf-8"))
+            mtd_helper_local = ROLLBACK_DIR / "crumpet-rollback-mtd"
+            mtd_helper_sha = tool_hashes["crumpet-rollback-mtd"]
+            if digest_file(mtd_helper_local) != mtd_helper_sha:
+                raise ValueError("crumpet-rollback-mtd SHA-256 mismatch")
+            _upload_verified(sess, mtd_helper_local, mtd_helper_remote, mtd_helper_sha)
+            sess.shell(f"chmod 0700 {mtd_helper_remote}")
+            scan_helper = mtd_helper_remote
+        else:
+            scan_helper = "/sbin/crumpet-mtd"
+
+        boot_bb, boot_good_offsets = scan_partition_bad_blocks(
+            sess.shell, scan_helper, boot_dev, boot_entry["size"], f"boot_{target}", min_good=1
+        )
+        for req_name, need, allow_bad in (("misc", 2, True), ("brhgptpl_0", 1, False)):
+            req = next(p for p in inventory if p["name"] == req_name)
+            scan_partition_bad_blocks(
+                sess.shell, scan_helper, f"/dev/mtd/mtd{req['index']}", req["size"], req_name,
+                min_good=need, allow_bad=allow_bad,
+            )
+
         orig_boot_path = work / f"original-boot_{target}.bin"
-        orig_boot_sha = copy_partition(sess.adb, boot_dev, boot_entry["size"], orig_boot_path)
+        if boot_bb["offsets"]:
+            orig_boot_sha = copy_partition_logical(
+                sess.adb, sess.shell, scan_helper, boot_dev, boot_entry["size"],
+                boot_bb["offsets"], orig_boot_path, f"{remote_dir}/orig-boot.bin",
+            )
+        else:
+            orig_boot_sha = copy_partition(sess.adb, boot_dev, boot_entry["size"], orig_boot_path)
         orig_boot_bytes = orig_boot_path.read_bytes()
         event("boot-snapshot-verified", partition=f"boot_{target}", sha256=orig_boot_sha)
 
@@ -1388,7 +1437,13 @@ def install_live(args: argparse.Namespace) -> None:
             build_manifest["doebrite_chainb"] = wrap_manifest
             event("container-built", target=target, sha256=wrap_manifest["image_sha256"],
                   payload_end=wrap_manifest["payload_end"])
-        padded_new_boot = new_boot_img.ljust(BOOT_MAX_SIZE, b"\xff")
+        boot_good_capacity = len(boot_good_offsets) * BLOCK
+        if len(new_boot_img) > boot_good_capacity:
+            raise ValueError(
+                f"boot_{target} has only {len(boot_good_offsets)} good blocks ({boot_good_capacity} bytes), "
+                f"need {len(new_boot_img)} bytes; refusing writes"
+            )
+        padded_new_boot = new_boot_img.ljust(boot_good_capacity, b"\xff")
 
         block_scratch = work / "block-scratch.bin"
         block_scratch.write_bytes(bytes(BLOCK))
@@ -1406,6 +1461,8 @@ def install_live(args: argparse.Namespace) -> None:
             "padded_boot_sha256": sha(padded_new_boot),
             "build": build_manifest,
         }
+        if boot_bb["bad"] > 0:
+            plan_report["boot_bad_block_offsets"] = boot_bb["offsets"]
         plan_name = "ota-block-plan.json" if ota_only else "root-adb-plan.json"
         (work / plan_name).write_text(json.dumps(plan_report, indent=2) + "\n", encoding="utf-8")
         event(
@@ -1422,16 +1479,8 @@ def install_live(args: argparse.Namespace) -> None:
         if not args.execute:
             return
 
-        tool_hashes = json.loads((ROLLBACK_DIR / "tools.json").read_text(encoding="utf-8"))
-        mtd_helper_local = ROLLBACK_DIR / "crumpet-rollback-mtd"
-        mtd_helper_sha = tool_hashes["crumpet-rollback-mtd"]
-        if digest_file(mtd_helper_local) != mtd_helper_sha:
-            raise ValueError("crumpet-rollback-mtd SHA-256 mismatch")
-        mtd_helper_remote = f"{remote_dir}/crumpet-rollback-mtd"
-        _upload_verified(sess, mtd_helper_local, mtd_helper_remote, mtd_helper_sha)
-        sess.shell(f"chmod 0700 {mtd_helper_remote}")
-
-        sess.shell(f"{mtd_helper_remote} check {boot_dev} 0 {BOOT_MAX_SIZE}")
+        if not boot_bb["offsets"]:
+            sess.shell(f"{mtd_helper_remote} check {boot_dev} 0 {BOOT_MAX_SIZE}")
 
         gpt_dirty = False
         bcb_dirty = False
@@ -1443,6 +1492,8 @@ def install_live(args: argparse.Namespace) -> None:
         orig_crumpet_boot0_sha = None
         orig_crumpet_tee1 = None
         orig_crumpet_tee1_sha = None
+        tee1_good_offsets = None
+        tee1_has_bad = False
         boot_dirty = False
         slot_dirty = False
         powered_off = False
@@ -1497,12 +1548,23 @@ def install_live(args: argparse.Namespace) -> None:
                         )
                     orig_boot0_path = work / "original-brhgptpl_0.bin"
                     orig_tee1_path = work / "original-tee1.bin"
+                    tee1_dev = f"/dev/mtd/mtd{tee1_entry['index']}"
+                    tee1_bb, tee1_good_offsets = scan_partition_bad_blocks(
+                        sess.shell, mtd_helper_remote, tee1_dev, tee1_entry["size"], "tee1", min_good=12
+                    )
+                    tee1_has_bad = bool(tee1_bb["offsets"])
                     orig_crumpet_boot0_sha = copy_partition(
                         sess.adb, f"/dev/mtd/mtd{mtd0_entry['index']}", mtd0_entry["size"], orig_boot0_path
                     )
-                    orig_crumpet_tee1_sha = copy_partition(
-                        sess.adb, f"/dev/mtd/mtd{tee1_entry['index']}", tee1_entry["size"], orig_tee1_path
-                    )
+                    if tee1_bb["offsets"]:
+                        orig_crumpet_tee1_sha = copy_partition_logical(
+                            sess.adb, sess.shell, mtd_helper_remote, tee1_dev, tee1_entry["size"],
+                            tee1_bb["offsets"], orig_tee1_path, f"{remote_dir}/orig-tee1.bin",
+                        )
+                    else:
+                        orig_crumpet_tee1_sha = copy_partition(
+                            sess.adb, tee1_dev, tee1_entry["size"], orig_tee1_path
+                        )
                     orig_crumpet_boot0 = orig_boot0_path.read_bytes()
                     orig_crumpet_tee1 = orig_tee1_path.read_bytes()
                     event(
@@ -1536,6 +1598,8 @@ def install_live(args: argparse.Namespace) -> None:
                 orig_boot_bytes, padded_new_boot,
                 block_scratch, remote_dir, bind, event,
                 limited=(board == "doebrite"),
+                physical_offsets=boot_good_offsets,
+                use_logical=bool(boot_bb["offsets"]),
             )
             if switch_slot:
                 slot_dirty = True
@@ -1572,11 +1636,17 @@ def install_live(args: argparse.Namespace) -> None:
                     rb_errors.append(f"slot: {rb_err}")
             if boot_dirty:
                 try:
+                    assert_live_bad_blocks(
+                        sess.shell, mtd_helper_remote, boot_dev, boot_entry["size"],
+                        boot_bb["offsets"], f"boot_{target}",
+                    )
                     _write_mtd_blocks(
                         sess, mtd_helper_remote, boot_dev,
                         None, orig_boot_bytes,
                         block_scratch, remote_dir, bind, event,
                         limited=(board == "doebrite"),
+                        physical_offsets=boot_good_offsets,
+                        use_logical=bool(boot_bb["offsets"]),
                     )
                     event("rollback-boot-verified", partition=f"boot_{target}", sha256=orig_boot_sha)
                 except BaseException as rb_err:
@@ -1632,13 +1702,19 @@ def install_live(args: argparse.Namespace) -> None:
                         raise ValueError("Crumpet bootchain rollback snapshot SHA-256 mismatch")
                     mtd0_entry = next(p for p in inventory if p["name"] == "brhgptpl_0")
                     tee1_entry = next(p for p in inventory if p["name"] == "tee1")
+                    mtd0_dev = f"/dev/mtd/mtd{mtd0_entry['index']}"
+                    tee1_dev = f"/dev/mtd/mtd{tee1_entry['index']}"
+                    assert_live_bad_blocks(sess.shell, mtd_helper_remote, mtd0_dev, mtd0_entry["size"], [], "brhgptpl_0")
+                    assert_live_bad_blocks(sess.shell, mtd_helper_remote, tee1_dev, tee1_entry["size"], tee1_bb["offsets"], "tee1")
                     _write_mtd_blocks(
-                        sess, mtd_helper_remote, f"/dev/mtd/mtd{mtd0_entry['index']}",
+                        sess, mtd_helper_remote, mtd0_dev,
                         None, orig_crumpet_boot0, block_scratch, remote_dir, bind, event,
                     )
                     _write_mtd_blocks(
-                        sess, mtd_helper_remote, f"/dev/mtd/mtd{tee1_entry['index']}",
+                        sess, mtd_helper_remote, tee1_dev,
                         None, orig_crumpet_tee1, block_scratch, remote_dir, bind, event,
+                        physical_offsets=tee1_good_offsets,
+                        use_logical=tee1_has_bad,
                     )
                     event("rollback-bootchain-verified",
                           boot0_sha256=orig_crumpet_boot0_sha, tee1_sha256=orig_crumpet_tee1_sha)

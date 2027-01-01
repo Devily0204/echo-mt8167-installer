@@ -593,7 +593,12 @@ class TestRootAdbBuilder(unittest.TestCase):
                 fake_sess.adb = ["adb", "-s", "test"]
                 fake_sess.board = board
                 fake_sess.identity.return_value = (inventory, "a" * 64)
-                fake_sess.shell.side_effect = lambda cmd, **_kw: "a" if cmd == "/sbin/crumpet-active-slot.sh" else ""
+                dev_blocks = {f"/dev/mtd/mtd{p['index']}": p["size"] // root_adb.BLOCK for p in inventory}
+                fake_sess.shell.side_effect = lambda cmd, **_kw: (
+                    "a" if cmd == "/sbin/crumpet-active-slot.sh"
+                    else f"blocks={dev_blocks[cmd.split()[-1]]} bad=0 offsets=none" if " badblocks " in cmd
+                    else ""
+                )
                 fake_sess.read_system_slot.side_effect = lambda sl, _m, fetch_bytes=False: {
                     "supported": True,
                     "fingerprint": "NS6575/8349N",

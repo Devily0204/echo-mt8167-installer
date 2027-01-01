@@ -900,11 +900,15 @@ def _mark_sanitized_boot(out: bytearray) -> None:
         out[608:608 + len(marker)] = marker
 
 
-def _sanitize_android_boot(boot_bytes: bytes, extra_secrets: Iterable[str]) -> Tuple[bytes, bool, bool]:
+def _sanitize_android_boot(
+    boot_bytes: bytes, extra_secrets: Iterable[str], *, require_recognized: bool = False
+) -> Tuple[bytes, bool, bool]:
     """Sanitize a single Android boot image (cmdline, embedded DTB, and gzip ramdisk). Fails closed."""
     if len(boot_bytes) < 0x800 or boot_bytes[:8] != b"ANDROID!":
-        if all(b in (0x00, 0xFF) for b in boot_bytes[:4096]):
+        if all(b in (0x00, 0xFF) for b in boot_bytes):
             return boot_bytes, True, False
+        if require_recognized:
+            return b"", False, False
         out = bytearray(boot_bytes)
         mod = _scrub_bytes_inplace(out, extra_secrets)
         return bytes(out), True, mod
@@ -935,11 +939,15 @@ def _sanitize_android_boot(boot_bytes: bytes, extra_secrets: Iterable[str]) -> T
         modified = True
 
     # 3. Decompress, sanitize, and verify the gzip/newc ramdisk (plain or 512-byte MTK-wrapped).
+    actual_rs = rs
     if rs > 0:
         rd_off = page + align(ks)
         old_rd_span = align(rs)
         if rd_off + rs > len(out) or rd_off + old_rd_span > len(out):
             return b"", False, False
+        if not all(b in (0x00, 0xFF) for b in out[page + ks:rd_off]):
+            out[page + ks:rd_off] = b"\x00" * (rd_off - (page + ks))
+            modified = True
         mtk_hdr_len = 0
         gz_off = rd_off
         gz_len = rs
@@ -961,7 +969,14 @@ def _sanitize_android_boot(boot_bytes: bytes, extra_secrets: Iterable[str]) -> T
                 struct.pack_into("<I", out, rd_off + 4, len(new_gz))
             out[gz_off:rd_off + old_rd_span] = new_gz.ljust(old_rd_span - mtk_hdr_len, b"\0")
             struct.pack_into("<I", out, 16, new_rs)
+            actual_rs = new_rs
             modified = True
+
+    # Wipe any non-erased trailing slack past the exact declared boot payload (including page padding).
+    payload_end = (rd_off + actual_rs) if rs > 0 else (page + ks)
+    if payload_end < len(out) and not all(b in (0x00, 0xFF) for b in out[payload_end:]):
+        out[payload_end:] = b"\xff" * (len(out) - payload_end)
+        modified = True
 
     if _scrub_bytes_inplace(out, extra_secrets):
         modified = True
@@ -970,7 +985,9 @@ def _sanitize_android_boot(boot_bytes: bytes, extra_secrets: Iterable[str]) -> T
     return bytes(out), True, modified
 
 
-def sanitize_boot_image_bytes(boot_bytes: bytes, extra_secrets: Iterable[str] = ()) -> Tuple[bytes, bool, bool]:
+def sanitize_boot_image_bytes(
+    boot_bytes: bytes, extra_secrets: Iterable[str] = (), *, require_recognized: bool = False
+) -> Tuple[bytes, bool, bool]:
     """Sanitize stock, Root-ADB, or Doebrite-wrapped boot partition bytes. Fails closed on unparseable layouts."""
     if len(boot_bytes) > DOEBRITE_PAYLOAD_OFFSET + 0x800 and boot_bytes[:8] == b"ANDROID!" and struct.unpack_from("<I", boot_bytes, 36)[0] > 0x10000:
         # Legacy inner-ANDROID! container at 0x100000.
@@ -1029,13 +1046,19 @@ def sanitize_boot_image_bytes(boot_bytes: bytes, extra_secrets: Iterable[str] = 
             out[64:576] = enc.ljust(512, b"\0")
             modified = True
 
+        # Wipe any non-erased trailing bytes past the declared Stage-2 ramdisk.
+        tail_start = ram_abs + rd_len
+        if tail_start < len(out) and not all(b in (0x00, 0xFF) for b in out[tail_start:]):
+            out[tail_start:] = b"\xff" * (len(out) - tail_start)
+            modified = True
+
         if _scrub_bytes_inplace(out, extra_secrets):
             modified = True
         if modified:
             _mark_sanitized_boot(out)
         return bytes(out), True, modified
 
-    return _sanitize_android_boot(boot_bytes, extra_secrets)
+    return _sanitize_android_boot(boot_bytes, extra_secrets, require_recognized=require_recognized)
 
 
 def verify_no_leaks(directory: Path, secrets: Iterable[str]) -> None:
@@ -1067,10 +1090,30 @@ def _find_partition_file(backup_dir: Path, name: str) -> Optional[Path]:
     return None
 
 
-def _check_firmware_support(output_dir: Path, board: str, active_slot: Optional[str], lk_info: Dict[str, Any]) -> List[Dict[str, str]]:
+def _strip_known_bad_blocks(raw: bytes, part_meta: Optional[Dict[str, Any]]) -> bytes:
+    """Return logical good-block bytes if raw is a full physical dump with known bad_block_offsets."""
+    if not part_meta:
+        return raw
+    offsets = part_meta.get("bad_block_offsets")
+    size = part_meta.get("size")
+    erase_size = part_meta.get("erase_size") or 262144
+    if not offsets or size is None or len(raw) != size or len(raw) % erase_size != 0:
+        return raw
+    bad_set = set(offsets)
+    return b"".join(raw[off:off + erase_size] for off in range(0, len(raw), erase_size) if off not in bad_set)
+
+
+def _check_firmware_support(
+    output_dir: Path,
+    board: str,
+    active_slot: Optional[str],
+    lk_info: Dict[str, Any],
+    part_meta_by_name: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, str]]:
     """List backed-up LK / Crumpet preloader / TEE2 images that match no qualified profile."""
     if board not in ("crumpet", "doebrite"):
         return []
+    part_meta_by_name = part_meta_by_name or {}
     findings: List[Dict[str, str]] = []
 
     def _add(component: str, reason: str, file: str, detail: str) -> None:
@@ -1083,7 +1126,17 @@ def _check_firmware_support(output_dir: Path, board: str, active_slot: Optional[
         if not item or not (item.get("mtk_header") or item["detected_build_strings"]):
             continue
         path = _find_partition_file(output_dir, slot)
-        if lk_profiles.find_profile_for_lk(path.read_bytes(), board=board, require_full_partition=True) is None:
+        lk_meta = part_meta_by_name.get(slot) or {}
+        lk_raw_disk = path.read_bytes()
+        lk_bad = lk_meta.get("bad_block_offsets") or []
+        lk_erase = lk_meta.get("erase_size") or 262144
+        if lk_bad and len(lk_raw_disk) == lk_profiles.LK_PARTITION_SIZE:
+            lk_check = _strip_known_bad_blocks(lk_raw_disk, lk_meta)
+            lk_expected = lk_profiles.LK_PARTITION_SIZE - len(lk_bad) * lk_erase
+        else:
+            lk_check = lk_raw_disk
+            lk_expected = lk_profiles.LK_PARTITION_SIZE
+        if lk_profiles.find_profile_for_lk(lk_check, board=board, expected_size=lk_expected) is None:
             builds = ", ".join(item["detected_build_strings"]) or "no build string"
             digest = (item.get("mtk_header") or {}).get("body_sha256") or item["partition_sha256"]
             _add(slot, "unknown LK build", path.name, f"{builds}, sha256={digest[:12]}, active slot: {active_slot or 'unknown'}")
@@ -1096,7 +1149,17 @@ def _check_firmware_support(output_dir: Path, board: str, active_slot: Optional[
     from firmware_profile import BLOCK, STOCK_REF, canonical_boot0_after_donor, canonical_boot0_tail, get_stock_profiles
     from install_bootchain import match_tee2_profiles
     profiles = get_stock_profiles()
-    boot0, tee2 = boot0_file.read_bytes(), tee2_file.read_bytes()
+    boot0 = boot0_file.read_bytes()
+    tee2_meta = part_meta_by_name.get("tee2") or {}
+    tee2_raw_disk = tee2_file.read_bytes()
+    tee2_bad = tee2_meta.get("bad_block_offsets") or []
+    tee2_erase = tee2_meta.get("erase_size") or BLOCK
+    if tee2_bad and len(tee2_raw_disk) == STOCK_REF["tee2_size"]:
+        tee2 = _strip_known_bad_blocks(tee2_raw_disk, tee2_meta)
+        tee2_expected = STOCK_REF["tee2_size"] - len(tee2_bad) * tee2_erase
+    else:
+        tee2 = tee2_raw_disk
+        tee2_expected = STOCK_REF["tee2_size"]
     boot0_names: Set[str] = set()
     brlyt_sha = _sha256(boot0[:0x2000])
     if len(boot0) == BLOCK and boot0[0x8000:0x8004] == b"MMM\x01":
@@ -1115,7 +1178,7 @@ def _check_firmware_support(output_dir: Path, board: str, active_slot: Optional[
         builds = ", ".join(_extract_build_strings(boot0[0x8000:])) or "no build string"
         _add("brhgptpl_0", "unknown preloader", boot0_file.name, f"{builds}, sha256={tail_sha[:12]}, brlyt={brlyt_sha[:12]}")
     try:
-        tee2_names = {p["name"] for p, _ in match_tee2_profiles(tee2)}
+        tee2_names = {p["name"] for p, _ in match_tee2_profiles(tee2, expected_size=tee2_expected)}
     except ValueError:
         _add("tee2", "unknown TEE2", tee2_file.name, f"sha256={_sha256(tee2)[:12]}")
     else:
@@ -1200,26 +1263,44 @@ def build_report(
 
     manifest_path = output_dir / "manifest.json"
     backup_manifest: Optional[Dict[str, Any]] = None
+    part_meta_by_name: Dict[str, Dict[str, Any]] = {}
     if manifest_path.is_file():
         try:
             raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            parsed_parts: List[Dict[str, Any]] = []
+            for p in raw_m.get("partitions", []):
+                bb_conflict = bool(p.get("bad_blocks_conflict"))
+                bb_count = p.get("bad_blocks")
+                if not bb_conflict and bb_count is None:
+                    m_bb = re.search(r"(?m)^bad_blocks=(\d+)\s*$", p.get("sysfs") or "")
+                    if m_bb:
+                        bb_count = int(m_bb.group(1))
+                entry: Dict[str, Any] = {
+                    "name": p.get("name"),
+                    "index": p.get("index"),
+                    "size": p.get("size"),
+                    "erase_size": p.get("erase_size"),
+                    "raw_size": p.get("raw_size"),
+                    "sha256": "<REDACTED>" if p.get("name") in ("idme_nand", "persist", "userdata") else p.get("sha256"),
+                }
+                if bb_conflict:
+                    entry["bad_blocks_conflict"] = True
+                    entry["helper_bad_blocks"] = p.get("helper_bad_blocks")
+                    entry["sysfs_bad_blocks"] = p.get("sysfs_bad_blocks")
+                elif bb_count is not None:
+                    entry["bad_blocks"] = bb_count
+                if "bad_block_offsets" in p:
+                    entry["bad_block_offsets"] = p["bad_block_offsets"]
+                parsed_parts.append(entry)
+                if entry.get("name"):
+                    part_meta_by_name[entry["name"]] = entry
             backup_manifest = {
                 "state": raw_m.get("state"),
                 "backup_type": raw_m.get("backup_type", "privacy" if privacy else "full"),
                 "created_utc": raw_m.get("created_utc"),
                 "partition_bytes": raw_m.get("partition_bytes"),
                 "excluded_partitions": raw_m.get("excluded_partitions", []),
-                "partitions": [
-                    {
-                        "name": p.get("name"),
-                        "index": p.get("index"),
-                        "size": p.get("size"),
-                        "erase_size": p.get("erase_size"),
-                        "raw_size": p.get("raw_size"),
-                        "sha256": "<REDACTED>" if p.get("name") in ("idme_nand", "persist", "userdata") else p.get("sha256"),
-                    }
-                    for p in raw_m.get("partitions", [])
-                ],
+                "partitions": parsed_parts,
             }
         except (OSError, ValueError):
             backup_manifest = None
@@ -1231,7 +1312,7 @@ def build_report(
     for slot in ("lk_a", "lk_b"):
         p = _find_partition_file(output_dir, slot)
         if p and p.is_file():
-            lk_info[slot] = analyze_lk(p.read_bytes())
+            lk_info[slot] = analyze_lk(_strip_known_bad_blocks(p.read_bytes(), part_meta_by_name.get(slot)))
     if "lk_a" in lk_info and "lk_b" in lk_info:
         lk_info["lk_a_equals_lk_b"] = (lk_info["lk_a"]["partition_sha256"] == lk_info["lk_b"]["partition_sha256"])
 
@@ -1244,13 +1325,13 @@ def build_report(
     for name in ("tee1", "tee2"):
         p = _find_partition_file(output_dir, name)
         if p and p.is_file():
-            tee_info[name] = analyze_tee(p.read_bytes())
+            tee_info[name] = analyze_tee(_strip_known_bad_blocks(p.read_bytes(), part_meta_by_name.get(name)))
 
     boot_info: Dict[str, Any] = {}
     for name in ("boot_a", "boot_b"):
         p = _find_partition_file(output_dir, name)
         if p and p.is_file():
-            boot_info[name] = analyze_boot_image(p.read_bytes(), extra_secrets)
+            boot_info[name] = analyze_boot_image(_strip_known_bad_blocks(p.read_bytes(), part_meta_by_name.get(name)), extra_secrets)
 
     idme_analyzed = analyze_idme(idme_bytes) if idme_bytes else None
     idme_parse_failed = bool(idme_analyzed and idme_analyzed.get("parse_error"))
@@ -1286,7 +1367,7 @@ def build_report(
         "boot_slots": boot_info or None,
         "proc_mtd": proc_mtd,
         "backup": backup_manifest,
-        "unknown_firmware": _check_firmware_support(output_dir, board, active_slot, lk_info),
+        "unknown_firmware": _check_firmware_support(output_dir, board, active_slot, lk_info, part_meta_by_name),
     }
 
     report_json_path = output_dir / "device-report.json"
@@ -1454,7 +1535,29 @@ def format_report_text(report: Dict[str, Any]) -> str:
         lines.append(f"- Type:  {bkp.get('backup_type')}")
         if bkp.get("excluded_partitions"):
             lines.append(f"- Excluded (privacy): {', '.join(bkp['excluded_partitions'])}")
-        lines.append(f"- Partition count backed up: {len(bkp.get('partitions') or [])}")
+        parts = bkp.get("partitions") or []
+        lines.append(f"- Partition count backed up: {len(parts)}")
+        bb_parts = [p for p in parts if (p.get("bad_blocks") or 0) > 0]
+        conflict_parts = [p for p in parts if p.get("bad_blocks_conflict")]
+        if bb_parts or conflict_parts:
+            lines.append("- NAND bad blocks:")
+            for p in bb_parts:
+                erase = p.get("erase_size") or 262144
+                offs = p.get("bad_block_offsets")
+                if offs:
+                    blks = ", ".join(str(o // erase) for o in offs)
+                    hexs = ", ".join(hex(o) for o in offs)
+                    detail = f" (blocks: {blks}; offsets: {hexs})"
+                else:
+                    detail = ""
+                lines.append(f"  - {p.get('name')} (mtd{p.get('index')}): {p['bad_blocks']} bad block(s){detail}")
+            for p in conflict_parts:
+                lines.append(
+                    f"  - {p.get('name')} (mtd{p.get('index')}): CONFLICT "
+                    f"(helper={p.get('helper_bad_blocks')}, sysfs={p.get('sysfs_bad_blocks')})"
+                )
+        elif any("bad_blocks" in p for p in parts):
+            lines.append("- NAND bad blocks: none detected across backed-up partitions")
         lines.append("")
 
     if report.get("unknown_firmware"):
