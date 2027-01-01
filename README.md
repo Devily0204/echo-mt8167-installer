@@ -1,5 +1,15 @@
 # Echo MT8167 Mini-Linux RAM Recovery & Host Installer (`crumpet` / `doebrite`)
 
+>* **My device is using an unsupported LK version. What should I do?**
+>
+> At the time of writing, we support the newest OTA version `NS65751/8888`. The OTA will be installed in the *inactive* slot and the currently unsupported LK can be saved with a mode 0 backup afterward.
+> 
+> The mode 0 backup will list the files containing unknown versions. It would be great if these files could be sent to [echomt8167installer@gmail.com](mailto:echomt8167installer@gmail.com). This will enable me to add support and no OTA will be needed in the future.
+> 
+> * **Backup/Installation flagged an unknown preloader / tee / adbd / ...**
+>
+> The mode 0 backup will list the files containing unknown versions. It would be great if these files could be sent to [echomt8167installer@gmail.com](mailto:echomt8167installer@gmail.com). This will enable me to add support.
+
 A standalone, **recovery-image-free** and **OEM-binary-free** RAM recovery and cross-platform host installer for Amazon Echo MT8167 raw-NAND devices:
 
 - **Crumpet** (Echo Dot 3rd Gen Refresh — qualified Fire OS builds from 2019 factory firmware and `NS6545/2990N` to `NS65751/8888`, covering LK builds `674eac9-20190926_190455`, `8f1409d-20200425_062215`, `df24712-20210312_072713`, `8f885ae-20210414_064357`, `8680deb-20220401_063524`, `24eb7bc-20220827_065252`, `0db8914-20221005_064411`, and `6f7225e-20230407_002912`; unqualified firmware hashes/combinations are rejected fail-closed)
@@ -73,12 +83,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-Echo.ps1
 **Linux / macOS:**
 ```bash
 ./install-echo.sh
-```
-
-## Running Offline Tests
-
-```bash
-python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ## Q & A
