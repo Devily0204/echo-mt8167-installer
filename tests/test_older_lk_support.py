@@ -1054,6 +1054,7 @@ class BootchainProfileTests(unittest.TestCase):
                     (is_ns6548, "requires --lk-image"),
                     (lambda _b, _t, profile=None: profile["name"] == "crumpet_20190926", "requires --lk-image"),
                     (lambda _b, _t, profile=None: profile["name"] == "crumpet_20191028", "requires --lk-image"),
+                    (lambda _b, _t, profile=None: profile["name"] == "crumpet_20191028_tee20190926", "requires --lk-image"),
                     (lambda _b, _t, profile=None: profile["name"] == "crumpet_20230607", "requires --lk-image"),
                 ):
                     with patch.object(sys, "argv", base_argv), \
@@ -1350,6 +1351,8 @@ class BootchainProfileTests(unittest.TestCase):
             ("crumpet_20190926", 182344, 0xE3059BA1, 0xE3026B58, 0x00216281, None),
             ("crumpet_20191028", 182248, 0xE3059B71, 0xE3026AF8, 0x00216251,
              "5d238490937b02be417c97394b1998847f22c44ff947fc01d02e9ac183e8ad8b"),
+            ("crumpet_20191028_tee20190926", 182248, 0xE3059B71, 0xE3026AF8, 0x00216251,
+             "5d238490937b02be417c97394b1998847f22c44ff947fc01d02e9ac183e8ad8b"),
         ):
             with self.subTest(profile=name):
                 self.assertIn(name, profs)
@@ -1378,6 +1381,117 @@ class BootchainProfileTests(unittest.TestCase):
                 boot0[0x2CE00] = 0x42
                 bad = firmware_profile.canonical_boot0_after_donor(bytes(boot0), donor_end, gfh_end)
                 self.assertNotEqual(hashlib.sha256(bad).hexdigest(), prof["boot0_after_donor_sha256"])
+
+        # Verify crumpet_20191028_tee20190926 pairs crumpet_20191028 Boot0/OEM with crumpet_20190926 TEE1/TEE2.
+        p_hybrid = profs["crumpet_20191028_tee20190926"]
+        p_1028 = profs["crumpet_20191028"]
+        p_0926 = profs["crumpet_20190926"]
+        for key in ("boot0_gfh_end", "boot0_tail_sha256", "boot0_after_donor_sha256",
+                    "oem_code_sha256", "bridge_variant"):
+            self.assertEqual(p_hybrid[key], p_1028[key])
+        for key in ("tee1_blocks_sha256", "tee2_atf_offset", "tee2_atf_size",
+                    "tee2_atf_sha256", "tee2_tee_offset", "tee2_tee_size", "tee2_tee_sha256"):
+            self.assertEqual(p_hybrid[key], p_0926[key])
+
+    def test_crumpet_20191028_tee20190926_hybrid_disambiguates_stock_and_ensure(self):
+        h = lambda b: hashlib.sha256(b).hexdigest()
+        donor_end = 0x2C890
+        donor = bytearray(0x2D000)
+        donor[0x8000:0x8004] = b"MMM\x01"
+        struct.pack_into("<I", donor, 0x8020, donor_end - 0x8000)
+        donor[0x8300:donor_end] = b"\x5A" * (donor_end - 0x8300)
+        donor = bytes(donor)
+
+        def make_boot0(gfh_end, fill_byte):
+            buf = bytearray(firmware_profile.BLOCK)
+            buf[0x8000:0x8004] = b"MMM\x01"
+            struct.pack_into("<I", buf, 0x8020, gfh_end - 0x8000)
+            buf[0x8300:gfh_end] = bytes([fill_byte]) * (gfh_end - 0x8300)
+            return bytes(buf)
+
+        def make_tee1(fill_byte):
+            buf = bytearray(firmware_profile.STOCK_REF["tee1_size"])
+            buf[0] = fill_byte
+            return bytes(buf)
+
+        def make_tee2(fill_byte):
+            buf = bytearray(firmware_profile.STOCK_REF["tee2_size"])
+            struct.pack_into("<II32s", buf, 0, 0x58881688, 0xE600, b"atf")
+            buf[0x200:0x200 + 0xE600] = bytes([fill_byte]) * 0xE600
+            struct.pack_into("<II32s", buf, 0xE800, 0x58881688, 0x232E00, b"tee")
+            buf[0xEA00:0xEA00 + 0x232E00] = bytes([fill_byte ^ 0x55]) * 0x232E00
+            return bytes(buf)
+
+        boot0_0926 = make_boot0(182344, 0x26)
+        boot0_1028 = make_boot0(182248, 0x28)
+        tee1_0926 = make_tee1(0x11)
+        tee1_1028 = make_tee1(0x22)
+        tee2_0926 = make_tee2(0x11)
+        tee2_1028 = make_tee2(0x22)
+        brlyt_sha = h(boot0_0926[:0x2000])
+
+        def make_prof(name, gfh_end, boot0, tee1, tee2):
+            return {
+                "name": name,
+                "boot0_gfh_end": gfh_end,
+                "boot0_tail_sha256": h(boot0[0x8000:]),
+                "boot0_after_donor_sha256": h(boot0[donor_end:]),
+                "oem_code_sha256": h(boot0[0x8300:0x8300 + firmware_profile.STOCK_REF["oem_code_size"]]),
+                "tee1_blocks_sha256": {
+                    str(n): h(tee1[n * firmware_profile.BLOCK:(n + 1) * firmware_profile.BLOCK])
+                    for n in firmware_profile.TEE1_BLOCKS
+                },
+                "tee2_atf_offset": 0,
+                "tee2_atf_size": 0xE600,
+                "tee2_atf_sha256": h(tee2[:0xE800]),
+                "tee2_tee_offset": 0xE800,
+                "tee2_tee_size": 0x232E00,
+                "tee2_tee_sha256": h(tee2[0xE800:0xE800 + 0x200 + 0x232E00]),
+            }
+
+        prof_0926 = make_prof("crumpet_20190926", 182344, boot0_0926, tee1_0926, tee2_0926)
+        prof_1028 = make_prof("crumpet_20191028", 182248, boot0_1028, tee1_1028, tee2_1028)
+        prof_hybrid = make_prof("crumpet_20191028_tee20190926", 182248, boot0_1028, tee1_0926, tee2_0926)
+        # Both shorter-GFH profiles share identical all-zero boot0_after_donor_sha256.
+        self.assertEqual(prof_0926["boot0_after_donor_sha256"], prof_hybrid["boot0_after_donor_sha256"])
+
+        with patch.object(firmware_profile, "get_stock_profiles",
+                          return_value=[prof_0926, prof_1028, prof_hybrid]), \
+                patch.dict(firmware_profile.STOCK_REF, {"boot0_brlyt_sha256": brlyt_sha}), \
+                patch.object(bootchain, "validate_boot_layout"):
+            # Shared TEE2 returns both crumpet_20190926 and crumpet_20191028_tee20190926.
+            self.assertEqual(
+                [p["name"] for p, _ in bootchain.match_tee2_profiles(tee2_0926)],
+                ["crumpet_20190926", "crumpet_20191028_tee20190926"],
+            )
+
+            # Stock selection disambiguates cleanly.
+            sel_hyb, rep_hyb = bootchain.select_stock_profile(boot0_1028, tee1_0926, tee2_0926, donor=donor)
+            sel_0926, _ = bootchain.select_stock_profile(boot0_0926, tee1_0926, tee2_0926, donor=donor)
+            sel_1028, _ = bootchain.select_stock_profile(boot0_1028, tee1_1028, tee2_1028, donor=donor)
+            self.assertEqual(sel_hyb["name"], "crumpet_20191028_tee20190926")
+            self.assertEqual(rep_hyb["tee2_profile"], "crumpet_20191028_tee20190926")
+            self.assertEqual(sel_0926["name"], "crumpet_20190926")
+            self.assertEqual(sel_1028["name"], "crumpet_20191028")
+
+            # Already-patched --ensure disambiguates via embedded OEM code in TEE1 even with shared after-donor hash.
+            for prof, b0, t1 in (
+                (prof_hybrid, boot0_1028, tee1_0926),
+                (prof_0926, boot0_0926, tee1_0926),
+            ):
+                patched_b0 = bootchain.device_preloader(b0, t1, donor=donor, profile=prof)
+                oem = bootchain.extract_oem_code(b0, t1, profile=prof)
+                patched_t1 = bytearray(t1)
+                patched_t1[0:firmware_profile.BLOCK] = b"P" * firmware_profile.BLOCK
+                patched_t1[0x2C0000 + 0x16000:0x2C0000 + 0x16000 + len(oem)] = oem
+                ens, _ = bootchain.select_stock_profile(
+                    patched_b0, bytes(patched_t1), tee2_0926, donor=donor, allow_patched=True
+                )
+                self.assertEqual(ens["name"], prof["name"])
+
+            # Unqualified reverse combination (20190926 preloader + 20191028 TEE2) stays rejected fail-closed.
+            with self.assertRaisesRegex(ValueError, r"TEE2 matches crumpet_20191028, preloader matches crumpet_20190926"):
+                bootchain.select_stock_profile(boot0_0926, tee1_1028, tee2_1028, donor=donor, allow_patched=True)
 
 
 if __name__ == "__main__":

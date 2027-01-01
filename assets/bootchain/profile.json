@@ -249,6 +249,29 @@
       "tee2_tee_offset": 59392,
       "tee2_tee_size": 2305536,
       "tee2_tee_sha256": "10c9c99b43f6c0c310db12bd3fff696896eee5d0c812216ac85126991145792c"
+    },
+    {
+      "name": "crumpet_20191028_tee20190926",
+      "description": "Fire OS Crumpet (20191028_214448 preloader + 20190926_190455 TEE1/TEE2)",
+      "boot0_gfh_end": 182248,
+      "boot0_tail_sha256": "96cdbf881dedfa5327580edb3006986fa16eb7baebe1fa9870c7ef62622724c0",
+      "boot0_after_donor_sha256": "c16e9ba4bf899767325e69fe19a1ba67a7c1ca88a0fe08a1806b7a24482e2f3e",
+      "oem_code_sha256": "1b00d06d4b0b7c09a9d9e6e50d75781f8fafe09ff0ec97e88950281d97733d1d",
+      "bridge_variant": "crumpet_20191028",
+      "tee1_blocks_sha256": {
+        "0": "562c42ba0430fd2b01688036c55d2357cece934625b242018febc664c6988f34",
+        "1": "f3266bbf632dcc554737a9840a6ae1e224506c959d68b3824a2f5e0c1d8eb683",
+        "2": "df65a198024150c1af5d10e188c15201f4c0fe40488b8368636ccea98b97d60b",
+        "3": "ef6f3e63fdedcd3c0dff0961599f4fd7f191a0f740dd0975bc3a4db67fe6d6b7",
+        "4": "5a221af40de6b95b2b534d8c7a6b3626d7092f4aac33d4f10d2cab9b671d711b",
+        "11": "3b874d3ba46c638fc3094f8e92fb744ca974893873f8885f54e23760f9b6311b"
+      },
+      "tee2_atf_offset": 0,
+      "tee2_atf_size": 58880,
+      "tee2_atf_sha256": "6c0138369b501d7c601bb1ab958ff24b44b3e282e5f7120a236edd1acf11ba37",
+      "tee2_tee_offset": 59392,
+      "tee2_tee_size": 2305536,
+      "tee2_tee_sha256": "d86b456a5e073b383e78db989b79a7ce1ac4ad2f82071936c12a9e7e7b56e447"
     }
   ],
   "donor_ota": {
