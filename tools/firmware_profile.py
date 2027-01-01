@@ -130,6 +130,8 @@ _BRIDGE_OEM_VARIANTS = {
     "6a79c5a7ac2022b35f51d5fb4fc5f012209d4375b2f405d56bfbef6281c533fe": "ns6548",
     # Crumpet 2019-09-26 factory preloader (same SRAM BSS as NS6548; +0x30 on helper functions, -0x48 on key_data).
     "b63d54fff8d18125d9d85ee79cfa9f7daa8c66ad79f1c81170f7cc8a2cfd88f3": "crumpet_20190926",
+    # Crumpet 2019-10-28 factory preloader (identical to NS6548 except key_data at 0x222af8).
+    "1b00d06d4b0b7c09a9d9e6e50d75781f8fafe09ff0ec97e88950281d97733d1d": "crumpet_20191028",
 }
 
 # Per-OEM-preloader patches for firmware_bridge.bin:
@@ -220,6 +222,10 @@ _BRIDGE_OEM_PATCHES = {
         (0x0594, 0xE30E33AD, 0xE30E32ED),  # r3 = 0x20e2ed (bldr_jump)
     ),
 }
+_BRIDGE_OEM_PATCHES["crumpet_20191028"] = tuple(
+    (0x02E4, 0xE3026D9C, 0xE3026AF8) if entry[0] == 0x02E4 else entry  # r6 = 0x222af8 (key_data)
+    for entry in _BRIDGE_OEM_PATCHES["ns6548"]
+)
 
 
 def _resolve_bridge_variant(oem_code_sha256: str | None) -> str:
