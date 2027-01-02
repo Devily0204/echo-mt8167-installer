@@ -214,7 +214,9 @@ def inputs(device_data=None, *, donor_preloader=None, oem_code=None, stock_pvt_d
 
 def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_code=None, stock_pvt_dtb=None,
           donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00,
-          lk_body_size=233532, lk_offset=0x100000):
+          lk_body_size=233532, lk_offset=0x100000, stage_offset=0x10C0000):
+    if stage_offset not in range(0x0E00000 + 11 * 0x40000, 0x1300000, 0x40000):
+        raise ValueError(f"unsupported TEE1 stage physical offset: {stage_offset:#x}")
     config = inputs(device_data, donor_preloader=donor_preloader, oem_code=oem_code,
                     stock_pvt_dtb=stock_pvt_dtb, donor_dir=donor_dir,
                     tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size,
@@ -230,7 +232,7 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
     used = (package_end + 0xFFF) & ~0xFFF
     assert stage[package_end:] == b"\xff" * (0x40000 - package_end)
     block = bytearray(build_block4_bootstrap(config["donor"]))
-    changes = {0x10C38: (0x18000000, 0x10C0000),
+    changes = {0x10C38: (0x18000000, stage_offset),
                0x10C40: (0x43000000, ENTRY), 0x10C50: (0x43000000, ENTRY),
                0x10C98: (0x43000000, ENTRY)}
     for offset, (old, new) in changes.items():
@@ -270,7 +272,7 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
     manifest = dict(format=1, hardware_tested=False, fireos_boot_verified=False,
                     firmware_initialization_requested=True, diagnostic_only=False,
                     slot_policy="positive priority after donor preloader consumes retry; preserve last zero-tries attempt",
-                    tee2_physical="0x2240000", tee2_bytes=0x500000,
+                    tee2_physical="0x2240000", tee2_bytes=0x500000, tee2_runtime_read_bytes=0x280000,
                     block4_sha256=sha(block), block11_sha256=sha(stage),
                     payload_destination=hex(ENTRY), payload_bytes=len(stage),
                     used_package_bytes=used, remaining_package_bytes=0x40000 - used,
@@ -299,6 +301,8 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
                     required_install_writes=["mtd0", "TEE1 blocks 0,1,2,3,4,11"],
                     source="tools/slot_loader.py")
     manifest["button_fastboot_requested"] = fastboot_args is not None
+    if stage_offset != 0x10C0000:
+        manifest["stage_physical_offset"] = hex(stage_offset)
     if fastboot_args is not None:
         manifest["lk_body_size"] = lk_body_size
         manifest["lk_offset"] = hex(lk_offset)
@@ -313,7 +317,7 @@ def build(device_data=None, fastboot_args=None, *, donor_preloader=None, oem_cod
 def write_candidate(output, device_data=None, tee1=None, fastboot_args=None, *,
                     donor_preloader=None, donor_atf=None, oem_code=None, stock_pvt_dtb=None,
                     donor_dir=None, tee2_atf_size=0xD600, tee2_tee_size=0x232C00,
-                    lk_body_size=233532, lk_offset=0x100000):
+                    lk_body_size=233532, lk_offset=0x100000, stage_offset=0x10C0000):
     if donor_preloader is None or donor_atf is None:
         loaded_pl, loaded_atf = donor_ota.load_donor_pair(donor_dir=donor_dir)
         donor_preloader = loaded_pl if donor_preloader is None else donor_preloader
@@ -322,7 +326,7 @@ def write_candidate(output, device_data=None, tee1=None, fastboot_args=None, *,
         device_data, fastboot_args,
         donor_preloader=donor_preloader, oem_code=oem_code, stock_pvt_dtb=stock_pvt_dtb,
         donor_dir=donor_dir, tee2_atf_size=tee2_atf_size, tee2_tee_size=tee2_tee_size,
-        lk_body_size=lk_body_size, lk_offset=lk_offset,
+        lk_body_size=lk_body_size, lk_offset=lk_offset, stage_offset=stage_offset,
     )
     manifest["tee2_atf_size"] = hex(tee2_atf_size)
     manifest["tee2_tee_size"] = hex(tee2_tee_size)

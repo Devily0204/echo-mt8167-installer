@@ -505,13 +505,18 @@ def all_loader_entry_thumbs():
     return frozenset(profile.symbol("loader_entry_thumb") for profile in PROFILES.values())
 
 
-def find_profile_for_lk(image, board="crumpet", *, require_full_partition=True):
+def find_profile_for_lk(image, board="crumpet", *, require_full_partition=True, expected_size=None):
     """Identify a qualified MTK-wrapped LK image, or return None.
 
     By default, requires an exact LK_PARTITION_SIZE (0x180000) partition read so
-    truncated or oversized MTD reads can never pass qualification.
+    truncated or oversized MTD reads can never pass qualification. When bad
+    blocks were stripped from a verified full physical partition, callers may
+    pass expected_size for exact logical-length enforcement.
     """
-    if require_full_partition and len(image) != LK_PARTITION_SIZE:
+    if expected_size is not None:
+        if len(image) != expected_size:
+            return None
+    elif require_full_partition and len(image) != LK_PARTITION_SIZE:
         return None
     if len(image) < 0x200:
         return None

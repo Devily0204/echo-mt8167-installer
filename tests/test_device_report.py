@@ -349,6 +349,8 @@ class DeviceReportTests(unittest.TestCase):
                     return f"[ro.serialno]: [{secret_dsn}]\n[ro.product.device]: [doebrite]\n".encode()
                 if cmd == "dmesg":
                     return f"androidboot.serialno={secret_dsn} mac={secret_mac} bt_mac={secret_mac_compact} key={secret_key}\n".encode()
+                if cmd.startswith("for n in size erasesize"):
+                    return b"bad_blocks=0\n"
                 return b"DATA"
 
             def fake_copy(adb, device, size, destination):
@@ -494,6 +496,8 @@ class DeviceReportTests(unittest.TestCase):
                         return idme_bytes
                     if cmd == "cat /proc/mounts":
                         return b"/dev/ubi1_3 /data ubifs rw 0 0\n" if mounted else b"rootfs / rootfs rw 0 0\n"
+                    if cmd.startswith("for n in size erasesize"):
+                        return b"bad_blocks=0\n"
                     return b"DATA"
 
                 def fake_copy(adb, device, size, destination):
@@ -685,6 +689,7 @@ class DeviceReportTests(unittest.TestCase):
                 if cmd == "cat /proc/mtd": return table.encode()
                 if cmd == "cat /dev/mtd/mtd0": return raw_idme
                 if cmd == "cat /proc/mounts": return b"rootfs / rootfs rw 0 0\n"
+                if cmd.startswith("for n in size erasesize"): return b"bad_blocks=0\n"
                 return b"DATA"
 
             def fail_on_tee1(adb, device, size, dest):

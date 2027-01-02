@@ -23,6 +23,7 @@ DONOR_ATF_SHA = DONOR_OTA["atf_sha256"]
 CONTEXT = 0x42000080
 CTRL = 0x21500d
 READ = 0x213b95
+ISBAD = 0x213677
 READ_COMMANDS = (0, 5, 0x30, 0x70, 0x90, 0xe0, 0xec, 0xee, 0xff)
 REQUIRED_PARTITIONS = {
     "brhgptpl_0": (0, 0x40000),
@@ -385,8 +386,9 @@ def assemble_arm(base, instructions, literals):
     for index, value in enumerate(words):
         if isinstance(value, tuple):
             if len(value) == 3:
-                _, condition, target = value
-                words[index] = condition << 28 | 0x0a000000 | ((target - index - 2) & 0xffffff)
+                op, condition, target = value
+                opcode = 0x0b000000 if op == "bl" else 0x0a000000
+                words[index] = condition << 28 | opcode | ((target - index - 2) & 0xffffff)
             else:
                 register, literal = value
                 offset = pool + 4 * literal - (base + 4 * index + 8)

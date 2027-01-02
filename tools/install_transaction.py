@@ -11,7 +11,17 @@ import subprocess
 import uuid
 from types import SimpleNamespace
 
-from backup_device import assert_restorable_backup, capture, copy_partition, partitions, storage_mounts
+from backup_device import (
+    assert_live_bad_blocks,
+    assert_restorable_backup,
+    capture,
+    copy_partition,
+    copy_partition_logical,
+    good_block_offsets,
+    partitions,
+    scan_partition_bad_blocks,
+    storage_mounts,
+)
 import finish_install
 import install_bootchain
 import install_slot
@@ -247,18 +257,48 @@ class Transaction:
         self.helpers(initial=True)
         # Reserve the block scratch file while the PC still has sufficient space.
         (self.work / "restore-block.bin").write_bytes(bytes(BLOCK))
-        # Fail before installation if a future raw restore would hit a bad block.
+        # Preflight bad-block scan across all boot-relevant partitions before any writes.
+        helper = f"{self.remote}/crumpet-rollback-mtd"
+        for req_name, need in (("misc", 2),) + (() if board == "doebrite" else (("tee2", 10),)):
+            req = next(p for p in inventory if p["name"] == req_name)
+            scan_partition_bad_blocks(self.shell, helper, f"/dev/mtd/mtd{req['index']}", req["size"], req_name, min_good=need)
+        boot_img_size = (self.args.images / "boot.img").stat().st_size
+        # Doebrite wraps boot.img into a fixed BOOT_SLOT_PHYSICAL_SIZE (0xF40000) container.
+        required_boot_bytes = 15990784 if board == "doebrite" else boot_img_size
         for item in entries:
-            if item["kind"] == "mtd":
-                self.shell(f"{self.remote}/crumpet-rollback-mtd check {self.device(item)} 0 {item['size']}")
+            if item["kind"] != "mtd":
+                continue
+            bb, good = scan_partition_bad_blocks(
+                self.shell, helper, self.device(item), item["size"], item["name"],
+                min_good=12 if item["name"] == "tee1" else 0,
+                allow_bad=(item["name"] != "brhgptpl_0"),
+            )
+            if item["name"].startswith("boot_") and len(good) * BLOCK < required_boot_bytes:
+                raise ValueError(
+                    f"{item['name']} has only {len(good)} good blocks ({len(good) * BLOCK} bytes), "
+                    f"need {required_boot_bytes} bytes for {board} boot image; refusing installation"
+                )
+            item["bad_block_offsets"] = bb["offsets"]
+            item["good_size"] = len(good) * BLOCK
+            if not bb["offsets"]:
+                self.shell(f"{helper} check {self.device(item)} 0 {item['size']}")
+        self.save(entries=entries)
         mounts = storage_mounts(capture(self.adb, "exec-out", "cat /proc/mounts").decode())
         try:
             self.unmount()
             for item in entries:
                 self.bind()
                 self.assert_unmounted()
-                print(f"Rollback snapshot {item['name']}: {item['size']} bytes", flush=True)
-                item["sha256"] = copy_partition(self.adb, self.device(item), item["size"], self.work / item["file"])
+                snap_size = item.get("good_size", item["size"])
+                print(f"Rollback snapshot {item['name']}: {snap_size} bytes", flush=True)
+                if item["kind"] == "mtd" and item.get("bad_block_offsets"):
+                    item["sha256"] = copy_partition_logical(
+                        self.adb, self.shell, helper, self.device(item), item["size"],
+                        item["bad_block_offsets"], self.work / item["file"],
+                        f"{self.remote}/snap-{item['name']}.bin",
+                    )
+                else:
+                    item["sha256"] = copy_partition(self.adb, self.device(item), item["size"], self.work / item["file"])
                 self.save(entries=entries)
         finally:
             for target_mount in reversed(mounts):
@@ -290,7 +330,19 @@ class Transaction:
             if item["file"] != item["name"] + ".bin":
                 raise ValueError("Invalid rollback snapshot filename")
             source = self.work / item["file"]
-            if source.stat().st_size != item["size"] or digest(source) != item["sha256"]:
+            if item["kind"] == "mtd" and "bad_block_offsets" in item:
+                bad_offs = item["bad_block_offsets"]
+                if (not isinstance(bad_offs, list)
+                        or not all(isinstance(o, int) and not isinstance(o, bool) for o in bad_offs)
+                        or bad_offs != sorted(set(bad_offs))):
+                    raise ValueError("Invalid bad_block_offsets in rollback journal: " + item["name"])
+                expected_good_size = len(good_block_offsets(item["size"], bad_offs)) * BLOCK
+                if item.get("good_size") != expected_good_size:
+                    raise ValueError("Inconsistent good_size in rollback journal: " + item["name"])
+                expected_file_size = expected_good_size
+            else:
+                expected_file_size = item["size"]
+            if source.stat().st_size != expected_file_size or digest(source) != item["sha256"]:
                 raise ValueError("Rollback snapshot is incomplete or changed: " + item["name"])
 
     def dirty(self, group):
@@ -350,10 +402,14 @@ class Transaction:
 
     def restore_raw(self, item, device):
         original = (self.work / item["file"]).read_bytes()
-        offsets = list(range(0, len(original), BLOCK))
-        for offset in offsets:
+        bad_offs = item.get("bad_block_offsets", [])
+        total_size = item["size"] if bad_offs else item.get("size", len(original))
+        good_offsets = good_block_offsets(total_size, bad_offs)
+        if len(original) != len(good_offsets) * BLOCK:
+            raise ValueError("Rollback snapshot length differs from good NAND blocks: " + item["name"])
+        for idx, offset in enumerate(good_offsets):
             remote_block = self.remote + "/block.bin"
-            block = original[offset:offset + BLOCK]
+            block = original[idx * BLOCK:(idx + 1) * BLOCK]
             checksum = hashlib.sha256(block).hexdigest()
             unchanged = False
             try:
@@ -375,13 +431,36 @@ class Transaction:
     def item_digest(self, item, device):
         if item["kind"] == "mtd":
             remote = self.remote + "/verify.bin"
-            self.shell(f"{self.remote}/crumpet-rollback-mtd read {device} 0 {item['size']} {remote}")
+            if item.get("bad_block_offsets"):
+                good_len = item.get("good_size", len(good_block_offsets(item["size"], item["bad_block_offsets"])) * BLOCK)
+                self.shell(f"{self.remote}/crumpet-rollback-mtd read-logical {device} {good_len} {remote}")
+            else:
+                self.shell(f"{self.remote}/crumpet-rollback-mtd read {device} 0 {item['size']} {remote}")
             return self.shell("sha256sum " + shlex.quote(remote)).split()[0]
         return self.remote_digest(device)
+
+    def verify_live_bad_blocks(self, item, device=None):
+        if item["kind"] != "mtd":
+            return
+        if device is None:
+            device = self.device(item)
+        has_recorded = "bad_block_offsets" in item
+        try:
+            assert_live_bad_blocks(
+                self.shell, f"{self.remote}/crumpet-rollback-mtd", device,
+                item["size"], item.get("bad_block_offsets", []), item["name"],
+            )
+        except (subprocess.SubprocessError, ValueError):
+            if has_recorded:
+                raise
+            # Pre-upgrade journal bundled a legacy helper without `badblocks`;
+            # verify live NAND still has zero bad blocks across the full partition.
+            self.shell(f"{self.remote}/crumpet-rollback-mtd check {device} 0 {item['size']}")
 
     def restore_item(self, item):
         self.bind()
         device = self.device(item)
+        self.verify_live_bad_blocks(item, device)
         try:
             unchanged = self.item_digest(item, device) == item["sha256"]
         except subprocess.CalledProcessError:
@@ -478,19 +557,18 @@ class Transaction:
                 )
         order = [name for name in ("boot_" + target, "system_" + target, "tee1", "brhgptpl_0")
                  if name in entries]
+        dirty_items = [entries[name] for name in order
+                       if ("bootchain" if name in ("tee1", "brhgptpl_0") else "slot") in self.report["dirty"]]
         if "slot" in self.report["dirty"]:
             try:
                 self.restore_selection()
             except BaseException as error:
                 errors.append("slot selection: " + str(error))
-        for name in order:
-            group = "bootchain" if name in ("tee1", "brhgptpl_0") else "slot"
-            if group not in self.report["dirty"]:
-                continue
+        for item in dirty_items:
             try:
-                self.restore_item(entries[name])
+                self.restore_item(item)
             except BaseException as error:
-                errors.append(name + ": " + str(error))
+                errors.append(item["name"] + ": " + str(error))
         if "bcb" in self.report["dirty"]:
             try:
                 self.restore_bcb_page()

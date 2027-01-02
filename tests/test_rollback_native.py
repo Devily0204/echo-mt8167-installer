@@ -18,6 +18,7 @@ class NativeRollbackChecks(unittest.TestCase):
                             "-o", str(executable)], check=True, capture_output=True)
             result = subprocess.run([str(executable), str(Path(folder) / "nand.bin")],
                                     check=True, capture_output=True)
+            self.assertIn(b"blocks=8 bad=2 offsets=0x0,0x80000", result.stdout)
             self.assertIn(b"both counters/success flags", result.stdout)
 
     def test_device_node_creation_race_revalidates_the_result(self):

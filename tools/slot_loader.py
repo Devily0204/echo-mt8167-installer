@@ -28,7 +28,8 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
           nonsecure=False, full_memory=False, embedded_dtb=False, chainload=False,
           stage2=False, stage2_copy_reset=False, stage2_expected=0, stage2_secure=False,
           stock_lk=False, stock_lk_boot4_reset=False,
-          stock_lk_handoff=False, firmware=None, lk_body_size=233532, lk_offset=0x100000):
+          stock_lk_handoff=False, firmware=None, lk_body_size=233532, lk_offset=0x100000,
+          legacy_linear=False):
     if not firmware:
         raise ValueError("this packaged generator supports the firmware handoff only")
     if lk_offset not in (0x100000, 0x280000):
@@ -183,15 +184,19 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
     code.extend((0xE3A0A001, 0xE3A00000, 0xF57FF04F,
                  0xEE070F15, 0xF57FF04F, 0xF57FF06F))
 
-    def read_call():
+    def read_call(on_error="fail"):
         load(0, reader.CONTEXT)
         load(1, OPS)
         call(reader.READ)
-        code.extend((0xE5890020, 0xE3500000, ("b", 4, "fail")))
-        load(0, FRAME + 36)
-        code.extend((0xE5900000, 0xE3500000, ("b", 1, "fail")))
+        if legacy_linear:
+            code.extend((0xE5890020, 0xE3500000, ("b", 4, "fail")))
+            load(0, FRAME + 36)
+            code.extend((0xE5900000, 0xE3500000, ("b", 1, "fail")))
+        else:
+            code.extend((0xE5890020, 0xE5991024, 0xE3510000, ("b", 1, "fail"),
+                         0xE3500000, ("b", 4, on_error)))
 
-    def read_object(physical_reg, size_reg, destination_reg):
+    def read_object(physical_reg, size_reg, destination_reg, on_error="fail"):
         load(0, OPS)
         code.extend((0xE3A01000, 0xE3A0200C))
         tag = f"zero_ops_{len(labels)}"
@@ -206,7 +211,7 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
                      0xE1A01621, 0xE1A01601, 0xE5801010))
         code.append(0xE1A01000 | destination_reg)
         code.append(0xE5801018)
-        read_call()
+        read_call(on_error=on_error)
         if not firmware:
             code.extend((0xE1A00000 | destination_reg, 0xE1A01000 | size_reg))
             load(2, HASH)
@@ -233,10 +238,18 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
         code.extend((0xE5901000, 0xE3110B01, ("b", 1, "normal_slot")))
         emit("B")
         code.extend((0xE3A00001, 0xE589003C))
-        load(5, lk_offset)
-        load(6, 0x3A000)
-        load(7, BOOT_IMAGE)
-        read_object(5, 6, 7)
+        if legacy_linear:
+            load(5, lk_offset)
+            load(6, 0x3A000)
+            load(7, BOOT_IMAGE)
+            read_object(5, 6, 7)
+        else:
+            load(4, 0x3A000)
+            load(5, lk_offset)
+            load(6, lk_offset + 0x180000)
+            load(7, BOOT_IMAGE)
+            code.extend((0xE3A08001, ("bl", 14, "read_blocks_skip_bad")))
+            load(7, BOOT_IMAGE)
         code.append(0xE5970000)
         load(1, MTK_MAGIC)
         code.extend((0xE1500001, ("b", 1, "fail"), 0xE5970004))
@@ -298,13 +311,25 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
     load(7, MISC_IMAGE)
     labels["misc_scan"] = len(code)
     emit("1")
-    read_object(5, 6, 7)
-    emit("m")
-    code.append(0xE5970360)
-    load(1, BCB_MAGIC)
-    code.extend((0xE1500001, ("b", 1, "misc_next")))
-    code.append(0xE5D70364)
-    code.extend((0xE3500001, ("b", 0, "slot_found")))
+    if legacy_linear:
+        read_object(5, 6, 7)
+        emit("m")
+        code.append(0xE5970360)
+        load(1, BCB_MAGIC)
+        code.extend((0xE1500001, ("b", 1, "misc_next")))
+        code.append(0xE5D70364)
+        code.extend((0xE3500001, ("b", 0, "slot_found")))
+    else:
+        code.extend((0xE1A00005, ("bl", 14, "check_block_bad"), ("b", 1, "misc_bad")))
+        read_object(5, 6, 7, on_error="misc_bad")
+        emit("m")
+        code.append(0xE5970360)
+        load(1, BCB_MAGIC)
+        code.extend((0xE1500001, ("b", 1, "misc_next")))
+        code.append(0xE5D70364)
+        code.extend((0xE3500001, ("b", 0, "slot_found"), ("b", 14, "misc_next")))
+        labels["misc_bad"] = len(code)
+        emit("!")
     labels["misc_next"] = len(code)
     load(1, MISC_RECORD)
     code.extend((0xE0855001, 0xE2844001, 0xE3540008,
@@ -348,16 +373,24 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
             call(E + 0x1A00)
 
     labels["boot"] = len(code)
-    load(4, BOOT_SIZE)
-    load(7, BOOT_IMAGE)
-    labels["boot_read"] = len(code)
-    load(6, 0x400000)
-    code.extend((0xE1540006, ("b", 2, "boot_read_size"), 0xE1A06004))
-    labels["boot_read_size"] = len(code)
-    read_object(5, 6, 7)
-    emit("b")
-    code.extend((0xE0855006, 0xE0877006, 0xE0444006,
-                 0xE3540000, ("b", 1, "boot_read")))
+    if legacy_linear:
+        load(4, BOOT_SIZE)
+        load(7, BOOT_IMAGE)
+        labels["boot_read"] = len(code)
+        load(6, 0x400000)
+        code.extend((0xE1540006, ("b", 2, "boot_read_size"), 0xE1A06004))
+        labels["boot_read_size"] = len(code)
+        read_object(5, 6, 7)
+        emit("b")
+        code.extend((0xE0855006, 0xE0877006, 0xE0444006,
+                     0xE3540000, ("b", 1, "boot_read")))
+    else:
+        load(4, BOOT_SIZE)
+        code.append(0xE0856004)
+        load(7, BOOT_IMAGE)
+        code.extend((0xE3A08000, ("bl", 14, "read_blocks_skip_bad"), 0xE5897040))
+        load(1, BOOT_IMAGE + BLOCK)
+        code.extend((0xE1570001, ("b", 3, "fail")))
     emit("R")
     load(4, BOOT_IMAGE)
     code.append(0xE5940000)
@@ -402,9 +435,14 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
     load(1, PAGE - 1)
     code.append(0xE0862001)
     load(1, 0xFFFFF800)
-    code.extend((0xE0022001, 0xE0800002))
-    load(1, BOOT_IMAGE + BOOT_SIZE)
-    code.extend((0xE0411000, 0xE1580001, ("b", 8, "fail")))
+    if legacy_linear:
+        code.extend((0xE0022001, 0xE0800002))
+        load(1, BOOT_IMAGE + BOOT_SIZE)
+        code.extend((0xE0411000, 0xE1580001, ("b", 8, "fail")))
+    else:
+        code.extend((0xE0022001, 0xE0800002,
+                     0xE5991040, 0xE1500001, ("b", 2, "fail"),
+                     0xE0411000, 0xE1580001, ("b", 8, "fail")))
     code.extend((0xE5D01000, 0xE351001F, ("b", 1, "fail"),
                  0xE5D01001, 0xE351008B, ("b", 1, "fail"),
                  0xE5D01002, 0xE3510008, ("b", 1, "fail")))
@@ -457,20 +495,33 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
     load(2, len(dtb))
     publish_cache(11, 2, "dtb")
     if firmware:
+        atf_size = int(firmware.get("atf_size", 0xD600))
+        tee_size = int(firmware.get("tee_size", 0x232C00))
+        if atf_size not in (0xD600, 0xE600) or tee_size not in (0x232C00, 0x232E00):
+            raise ValueError(f"unsupported TEE2 container sizes: atf={atf_size:#x}, tee={tee_size:#x}")
+        tee2_needed = (0x200 + atf_size + 0x200 + tee_size + BLOCK - 1) & ~(BLOCK - 1)
         emit("p")
         labels["firmware_prepare"] = len(code)
-        load(4, 0x500000)
-        load(5, 0x2240000)
-        load(7, 0x49000000)
-        emit("2")
-        labels["firmware_read"] = len(code)
-        load(6, 0x400000)
-        code.extend((0xE1540006, ("b", 2, "firmware_read_size"), 0xE1A06004))
-        labels["firmware_read_size"] = len(code)
-        read_object(5, 6, 7)
-        emit("e")
-        code.extend((0xE0855006, 0xE0877006, 0xE0444006,
-                     0xE3540000, ("b", 1, "firmware_read")))
+        if legacy_linear:
+            load(4, 0x500000)
+            load(5, 0x2240000)
+            load(7, 0x49000000)
+            emit("2")
+            labels["firmware_read"] = len(code)
+            load(6, 0x400000)
+            code.extend((0xE1540006, ("b", 2, "firmware_read_size"), 0xE1A06004))
+            labels["firmware_read_size"] = len(code)
+            read_object(5, 6, 7)
+            emit("e")
+            code.extend((0xE0855006, 0xE0877006, 0xE0444006,
+                         0xE3540000, ("b", 1, "firmware_read")))
+        else:
+            load(4, tee2_needed)
+            load(5, 0x2240000)
+            load(6, 0x2740000)
+            load(7, 0x49000000)
+            emit("2")
+            code.extend((0xE3A08001, ("bl", 14, "read_blocks_skip_bad")))
         emit("t")
 
         def copy_words(source, destination, size, tag):
@@ -486,10 +537,6 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
             code.extend((0xE599003C, 0xE3500000, ("b", 0, "bridge_kernel")))
             copy_words(E + FASTBOOT_STUB_OFFSET, 0x40C00390, 20, "copy_lk_stub")
             labels["bridge_kernel"] = len(code)
-        atf_size = int(firmware.get("atf_size", 0xD600))
-        tee_size = int(firmware.get("tee_size", 0x232C00))
-        if atf_size not in (0xD600, 0xE600) or tee_size not in (0x232C00, 0x232E00):
-            raise ValueError(f"unsupported TEE2 container sizes: atf={atf_size:#x}, tee={tee_size:#x}")
         tee_src = 0x49000200 + atf_size + 0x200
         tee_dst = 0x40C35200 + atf_size + 0x200
         if tee_dst + tee_size > 0x40E80000:
@@ -613,7 +660,34 @@ def build(force_b=False, uart=False, reset_at=None, wdt=False, recovery=False, s
     labels["halt"] = len(code)
     code.extend((0xE320F003, ("b", 14, "halt")))
 
-    code = [("b", word[1], labels[word[2]]) if isinstance(word, tuple) and len(word) == 3 else word
+    if not legacy_linear:
+        labels["check_block_bad"] = len(code)
+        code.extend((0xE92D400E, 0xE1A01620))
+        load(0, reader.CONTEXT)
+        call(reader.ISBAD)
+        code.extend((0xE5991024, 0xE3510000, ("b", 1, "fail"),
+                     0xE3500000, 0xE8BD800E))
+
+        labels["read_blocks_skip_bad"] = len(code)
+        code.append(0xE92D4800)
+        labels["read_blocks_loop"] = len(code)
+        code.extend((0xE3540000, ("b", 0, "read_blocks_done"),
+                     0xE1550006, ("b", 2, "read_blocks_eof"),
+                     0xE1A00005, ("bl", 14, "check_block_bad"),
+                     ("b", 0, "read_blocks_good")))
+        emit("!")
+        code.extend((0xE2855701, ("b", 14, "read_blocks_loop")))
+        labels["read_blocks_good"] = len(code)
+        code.extend((0xE3A0B701, 0xE154000B, 0x31A0B004))
+        read_object(5, 11, 7)
+        code.extend((0xE2855701, 0xE087700B, 0xE044400B,
+                     ("b", 14, "read_blocks_loop")))
+        labels["read_blocks_eof"] = len(code)
+        code.extend((0xE3580000, ("b", 1, "fail")))
+        labels["read_blocks_done"] = len(code)
+        code.append(0xE8BD8800)
+
+    code = [(word[0], word[1], labels[word[2]]) if isinstance(word, tuple) and len(word) == 3 else word
             for word in code]
     body = assemble(E, code, literals)
     assert len(body) < GATE - E
