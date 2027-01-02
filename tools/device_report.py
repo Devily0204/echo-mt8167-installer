@@ -88,7 +88,7 @@ QUALIFIED_GETVAR_PREFIXES = frozenset({
     "is-logical",
 })
 
-LK_BUILD_RE = re.compile(rb"[0-9a-f]{7,12}-20[0-9]{6}_[0-9]{6}")
+LK_BUILD_RE = re.compile(rb"[0-9a-fA-F]{7,12}-20[0-9]{6}_[0-9]{6}")
 GENERIC_BUILD_TS_RE = re.compile(rb"20[12][0-9]{5}_[0-9]{6}")
 MAC_RE = re.compile(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b")
 COMPACT_MAC_RE = re.compile(r"(?i)\b((?:bt_?|wifi_?|wlan_?|eth_?)?mac(?:_addr)?\s*[:=]\s*)([0-9a-f]{12})\b")

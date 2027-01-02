@@ -33,6 +33,7 @@ import lk_stage_minimal as minimal_stage
 import run_echo_fastboot as runner
 import slot_loader
 
+CRUMPET_LK_201906 = "6c96518-20190627_213148"
 CRUMPET_LK_2019 = "674eac9-20190926_190455"
 CRUMPET_LK_202004 = "8f1409d-20200425_062215"
 CRUMPET_LK0 = "df24712-20210312_072713"
@@ -42,11 +43,12 @@ CRUMPET_LK2 = "24eb7bc-20220827_065252"
 CRUMPET_LK3 = "0db8914-20221005_064411"
 CRUMPET_STOCK = "6f7225e-20230407_002912"
 DOEBRITE_STOCK = "6f7225e-20230406_233331"
-CRUMPET_ALL = (CRUMPET_STOCK, CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_202004, CRUMPET_LK_2019)
-CRUMPET_OLDER = (CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_202004, CRUMPET_LK_2019)
+CRUMPET_ALL = (CRUMPET_STOCK, CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_202004, CRUMPET_LK_2019, CRUMPET_LK_201906)
+CRUMPET_OLDER = (CRUMPET_LK3, CRUMPET_LK2, CRUMPET_LK_202204, CRUMPET_LK1, CRUMPET_LK0, CRUMPET_LK_202004, CRUMPET_LK_2019, CRUMPET_LK_201906)
 TEST_SERIAL = "G091470502050TEST"
 
 EXPECTED_LKS = {
+    CRUMPET_LK_201906: (231800, "d1d2b454605c83b426483f3888cba392c3e6d581be9495a304511df43d1144ba"),
     CRUMPET_LK_2019: (233000, "d110cacfb693890e9e2f541f2f06724b534d3d1a3f004dd060a0d7a51d71dbe6"),
     CRUMPET_LK_202004: (232968, "22eb850c4997f3e7d286d2c2ce68108fa7182d00a90b512a37a813b9c6c403e7"),
     CRUMPET_LK0: (233832, "be7ace2f9cda6686a91014c10a29339efa814dd81c434ec88e6519269c268bcd"),
@@ -66,6 +68,7 @@ STAGE_SHA256 = {
     CRUMPET_LK0: "b22751c4f49b265f879e8b8f43592146e07c16d59a9e89c1763e93a30506bbe2",
     CRUMPET_LK_202004: "93235a0e8a8d98426057cbf9598d6358876d2e43b6ce43533fa3ebad359d0033",
     CRUMPET_LK_2019: "90bdfa2288c0b54a7bca4c3fe728054691670cff47924b1391c80b1e2e384b61",
+    CRUMPET_LK_201906: "f7f5e69246b313bfa488fec738176bf764472263f04acaa7ff6d73823380c0ab",
 }
 MINIMAL_STAGE_SHA256 = "23182fa115d50c42236199c3964662d6a283b50e118c3dab999cd3d5674b87b7"
 FULL_BLOCK11_SHA = hashlib.sha256(b"\xff" * 0x40000).hexdigest()
@@ -239,6 +242,11 @@ class LKProfileTests(unittest.TestCase):
                 "loader_entry_thumb": 0x41E1D585, "get_devinfo_thumb": 0x41E23625,
                 "str_memory": 0x41E30187, "data_base": 0x41E38C80,
             },
+            CRUMPET_LK_201906: {
+                "loader_entry_thumb": 0x41E1D84D, "memcpy_even": 0x41E20870,
+                "get_devinfo_thumb": 0x41E2363D, "data_base": 0x41E385D8,
+                "str_bootargs": 0x41E33FD2, "mmu_entry_arm": 0x41E1A47C,
+            },
         }
         for build, checks in pinned.items():
             profile = lk_profiles.get_profile(build, "crumpet")
@@ -246,6 +254,8 @@ class LKProfileTests(unittest.TestCase):
                 self.assertEqual(profile.symbol(sym), addr, (build, sym))
         self.assertEqual(lk_profiles.get_profile(CRUMPET_LK3, "crumpet").symbols,
                          lk_profiles.get_profile(CRUMPET_STOCK, "crumpet").symbols)
+        import device_report
+        self.assertTrue(device_report.LK_BUILD_RE.fullmatch(b"6C96518-20190627_213148"))
 
     def test_profile_lookup_rejects_wrong_board_and_unknown_build(self):
         for build, board, pattern in (
@@ -841,7 +851,8 @@ class BootchainProfileTests(unittest.TestCase):
                                             (233364, 0x100000), (233364, 0x280000),
                                             (233000, 0x100000), (233000, 0x280000),
                                             (232968, 0x100000), (232968, 0x280000),
-                                            (232680, 0x100000), (232680, 0x280000)):
+                                            (232680, 0x100000), (232680, 0x280000),
+                                            (231800, 0x100000), (231800, 0x280000)):
                 with self.subTest(variant=variant, tee_size=hex(tee_size),
                                   lk_body_size=lk_body_size, lk_offset=hex(lk_offset)):
                     tee1, profile = self._leftover_stage(
