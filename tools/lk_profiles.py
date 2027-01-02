@@ -296,6 +296,47 @@ _LK_20200425_OVERRIDES = {
 }
 
 
+# daaf8c4-20210730_062616: 2021-07-30 Crumpet LK; shares the _SHARED .bss
+# layout, with shifted code/rodata/data_base matched in disassembly.
+_LK_20210730_OVERRIDES = {
+    "loader_entry_thumb": 0x41E1D50D,
+    "patch_loader_entry": 0x41E1D50C,
+    "loader_resume_thumb": 0x41E1D61D,
+    "patch_return_true": 0x41E01C68,
+    "patch_kernel_call": 0x41E1D204,
+    "patch_delay_loop": 0x41E10E38,
+    "patch_initializer_call": 0x41E1D622,
+    "patch_dtb_call": 0x41E1C3A2,
+    "patch_secondary_call": 0x41E1C348,
+    "patch_boot_linux_call": 0x41E1D47E,
+    "patch_slot_guard": 0x41E1C594,
+    "patch_init_branch": 0x41E1D7BC,
+    "initializer_thumb": 0x41E11A49,
+    "after_initializer_thumb": 0x41E1D6FF,
+    "core_boot_thumb": 0x41E1C211,
+    "secondary_boot_thumb": 0x41E1C1FD,
+    "dpc_queue_thumb": 0x41E1B105,
+    "cleanup_1_thumb": 0x41E142C9,
+    "cleanup_2_thumb": 0x41E1BBC5,
+    "cleanup_3_thumb": 0x41E12CED,
+    "cleanup_4_thumb": 0x41E1BE55,
+    "memcpy_even": 0x41E207E0,
+    "get_devinfo_thumb": 0x41E235AD,
+    "fdt_path_offset_thumb": 0x41E2119F,
+    "fdt_setprop_thumb": 0x41E21531,
+    "mmu_entry_arm": 0x41E1A26C,
+    "mmu_tail_thumb": 0x41E1AD9F,
+    "data_base": 0x41E389B0,
+    "str_boot_a": 0x41E329E1,
+    "str_slot_a": 0x41E329D5,
+    "str_memory": 0x41E3008F,
+    "str_reg": 0x41E2FFAA,
+    "str_chosen": 0x41E33B38,
+    "str_bootargs": 0x41E3405B,
+    "fastboot_cmd_handler": 0x41E1E0DC,
+}
+
+
 # 6c96518-20190627_213148: 2019-06-27 Crumpet factory LK; shares the _SHARED
 # .bss layout, with shifted code/rodata/data_base matched in disassembly.
 _LK_20190627_OVERRIDES = {
@@ -367,6 +408,7 @@ CRUMPET_BUILDS = (
     "0db8914-20221005_064411",
     "24eb7bc-20220827_065252",
     "8680deb-20220401_063524",
+    "daaf8c4-20210730_062616",
     "8f885ae-20210414_064357",
     "df24712-20210312_072713",
     "8f1409d-20200425_062215",
@@ -390,6 +432,10 @@ PROFILES = {
         "crumpet", "8680deb-20220401_063524", "Crumpet 2022-04-01",
         233364, "6c68c4c3deb2fce36ff1b2cba42e6da5f9dbe9e44ee49cdc01fcce4684f3f043",
         _LK_20220401_OVERRIDES),
+    "daaf8c4-20210730_062616": _profile(
+        "crumpet", "daaf8c4-20210730_062616", "Crumpet 2021-07-30",
+        232788, "6643b88986320e693fd92b831c9195a1907033df5b2ceb55bfc2433288db21a0",
+        _LK_20210730_OVERRIDES),
     "8f885ae-20210414_064357": _profile(
         "crumpet", "8f885ae-20210414_064357", "Crumpet 2021-04-14 (NS6548/3252)",
         232680, "01d3eb98502b483953bda99cef04ff0a81dd7c47442f60d3e66aa3a6c29d664a",
