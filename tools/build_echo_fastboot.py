@@ -101,6 +101,7 @@ def recovery_dtb(kernel, board="crumpet"):
     board_specs = {
         "crumpet": (b"amzn,crumpet-pvt\0", b"Amazon Crumpet DVT\0"),
         "doebrite": (b"amzn,doebrite-pvt\0", b"Amazon Doebrite Dvt\0"),
+        "pascal": (b"amzn,pascal-pvt\0", b"Amazon Pascal HVT\0"),
     }
     if board not in board_specs:
         raise ValueError(f"Unsupported board: {board!r}")
@@ -230,8 +231,10 @@ def patch_bootargs(fdt, cmdline):
     return out
 
 
-def boot_cmdline(slot, ramdisk_size, readonly=False):
+def boot_cmdline(slot, ramdisk_size, readonly=False, full_speed_usb=False):
     extra = " echo.readonly=1" if readonly else ""
+    if full_speed_usb:
+        extra += " musb_hdrc.speed=0"
     return (
         "console=ttyMT0,921600n1 earlycon=uart8250,mmio32,0x11005000 "
         f"initrd={RAMDISK_ADDR:#x},{ramdisk_size:#x} "
@@ -285,8 +288,8 @@ def mtk_header(kernel):
     return bytes(header)
 
 
-def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=False, lk_loader=False, board="crumpet", readonly=False, lk_build=None):
-    if board not in ("crumpet", "doebrite"):
+def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=False, lk_loader=False, board="crumpet", readonly=False, lk_build=None, full_speed_usb=False):
+    if board not in ("crumpet", "doebrite", "pascal"):
         raise ValueError(f"Unsupported board: {board!r}")
     profile = (lk_profiles.get_profile(lk_build, board) if lk_build is not None
                else lk_profiles.default_profile(board))
@@ -299,7 +302,7 @@ def build(kernel, fdt, ramdisk, slot, stage="minimal", canary=None, mmu_off=Fals
     dummy = minimal_ramdisk()
     require(dummy_off + len(dummy) <= STAGE_OFF, "Kernel and dummy ramdisk overlap stage area")
     require(RAMDISK_OFF + len(ramdisk) <= MAX_DOWNLOAD, "Bundle exceeds LK download limit")
-    cmdline = boot_cmdline(slot, len(ramdisk), readonly=readonly)
+    cmdline = boot_cmdline(slot, len(ramdisk), readonly=readonly, full_speed_usb=full_speed_usb)
     require(len(cmdline) <= 512, "Boot command line too long")
     fdt = patch_bootargs(fdt, cmdline)
     size = (max(FDT_OFF + len(fdt), dummy_off + len(dummy), RAMDISK_OFF + len(ramdisk)) + 0xFFF) & ~0xFFF
@@ -385,7 +388,7 @@ def main(argv=None):
     parser.add_argument("--kernel", "--recovery-kernel", dest="recovery_kernel", type=Path, help="Stock zImage-dtb (e.g. extracted via donor_ota.py)")
     parser.add_argument("--ramdisk", type=Path, help="Mini-Linux gzip/newc initramfs (.cpio.gz)")
     parser.add_argument("--slot", choices=("a", "b"), required=True)
-    parser.add_argument("--board", choices=("crumpet", "doebrite"), default="crumpet", help="Target Echo MT8167 board (default: crumpet)")
+    parser.add_argument("--board", choices=("crumpet", "doebrite", "pascal"), default="crumpet", help="Target Echo MT8167 board (default: crumpet)")
     parser.add_argument("--lk-build", help="Target LK build descriptor reported by getvar:lk_build_desc (defaults to the 2023 build for the board)")
     parser.add_argument("--output", required=True, type=Path, help="Output .bin")
     parser.add_argument("--stage", choices=("minimal", "dpc", "direct"), default="minimal", help="Project-owned direct stage (default), deferred-DPC stage, or LK loader experiment")
@@ -395,6 +398,7 @@ def main(argv=None):
     parser.add_argument("--parts-dir", type=Path, help="Export final ramdisk.bin, fdt.dtb and dummy-initramfs.gz")
     parser.add_argument("--fsync-fix", action="store_true", help="Patch an older crumpet-mtd build")
     parser.add_argument("--readonly", action="store_true", help="Boot RAM recovery in read-only mode (no UBI attach)")
+    parser.add_argument("--full-speed-usb", action="store_true", help="Run RAM recovery USB at 12 Mbit/s, for test-pad wiring that is not stable at high speed")
     args = parser.parse_args(argv)
     try:
         if args.recovery_kernel:
@@ -413,7 +417,8 @@ def main(argv=None):
             raise ValueError("Provide --ramdisk <initramfs.cpio.gz> (or legacy --recovery <recovery.img>)")
         if args.fsync_fix:
             ramdisk = patch_fsync(ramdisk)
-        result, manifest = build(kernel, fdt, ramdisk, args.slot, stage=args.stage, canary=args.canary, mmu_off=args.mmu_off, lk_loader=args.lk_loader, board=args.board, readonly=args.readonly, lk_build=args.lk_build)
+        result, manifest = build(kernel, fdt, ramdisk, args.slot, stage=args.stage, canary=args.canary, mmu_off=args.mmu_off, lk_loader=args.lk_loader, board=args.board, readonly=args.readonly, lk_build=args.lk_build, full_speed_usb=args.full_speed_usb)
+        manifest["full_speed_usb"] = args.full_speed_usb
         manifest["fdt_source"] = f"kernel-zImage appended {args.board} PVT at {fdt_offset:#x}"
         manifest["sources"] = {
             "recovery": str(args.recovery.resolve()) if args.recovery else None,

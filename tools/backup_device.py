@@ -229,7 +229,7 @@ def backup(args):
     readonly = bool(getattr(args, "readonly", False))
     adb = [args.adb, "-s", args.serial]
     if (capture(adb, "get-state").strip() != b"recovery"
-            or capture(adb, "shell", "getprop ro.product.device").strip() not in (b"crumpet", b"doebrite")
+            or capture(adb, "shell", "getprop ro.product.device").strip() not in (b"crumpet", b"doebrite", b"pascal")
             or not _has_recovery_version(adb)
             or capture(adb, "shell", "id -u").strip() != b"0"):
         raise ValueError("A single rooted Echo MT8167 RAM recovery connection is required")

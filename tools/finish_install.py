@@ -21,7 +21,7 @@ def writable_mounts(table):
 def finish(adb, *, readonly=False):
     rec_ver = capture(adb, "shell", "getprop ro.echo.recovery").strip()
     if (capture(adb, "get-state").strip() != b"recovery"
-            or capture(adb, "shell", "getprop ro.product.device").strip() not in (b"crumpet", b"doebrite")
+            or capture(adb, "shell", "getprop ro.product.device").strip() not in (b"crumpet", b"doebrite", b"pascal")
             or not rec_ver
             or capture(adb, "shell", "id -u").strip() != b"0"):
         raise ValueError("Echo MT8167 RAM recovery is required for shutdown")

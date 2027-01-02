@@ -65,6 +65,7 @@ if [ -r /proc/device-tree/compatible ]; then
     compat=$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)
     case "$compat" in
         *doebrite*) device_name="doebrite" ;;
+        *pascal*) device_name="pascal" ;;
         *crumpet*) device_name="crumpet" ;;
     esac
 fi

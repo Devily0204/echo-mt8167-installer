@@ -1069,7 +1069,7 @@ def _find_partition_file(backup_dir: Path, name: str) -> Optional[Path]:
 
 def _check_firmware_support(output_dir: Path, board: str, active_slot: Optional[str], lk_info: Dict[str, Any]) -> List[Dict[str, str]]:
     """List backed-up LK / Crumpet preloader / TEE2 images that match no qualified profile."""
-    if board not in ("crumpet", "doebrite"):
+    if board not in ("crumpet", "doebrite", "pascal"):
         return []
     findings: List[Dict[str, str]] = []
 

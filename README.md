@@ -1,4 +1,4 @@
-# Echo MT8167 Mini-Linux RAM Recovery & Host Installer (`crumpet` / `doebrite`)
+# Echo MT8167 Mini-Linux RAM Recovery & Host Installer (`crumpet` / `doebrite` / `pascal`)
 
 >* **My device is using an unsupported LK version. What should I do?**
 >
@@ -14,6 +14,7 @@ A standalone, **recovery-image-free** and **OEM-binary-free** RAM recovery and c
 
 - **Crumpet** (Echo Dot 3rd Gen Refresh — qualified Fire OS builds from 2019 factory firmware and `NS6545/2990N` to `NS65751/8888`, covering LK builds `6c96518-20190627_213148`, `674eac9-20190926_190455`, `8f1409d-20200425_062215`, `df24712-20210312_072713`, `8f885ae-20210414_064357`, `8680deb-20220401_063524`, `24eb7bc-20220827_065252`, `0db8914-20221005_064411`, and `6f7225e-20230407_002912`; unqualified firmware hashes/combinations are rejected fail-closed)
 - **Doebrite** (Echo Dot 3 with clock — qualified Fire OS builds `NS6561/4955N` and `NS6573/6562` to `NS65751/8888`; unqualified combinations are rejected fail-closed)
+- **Pascal** (Echo 3rd Gen, R9P2A5 — LK build `6f7225e-20230407_015438`): Mode 0, and Mode 2 with `--no-block-ota`, from `install-echo.sh` on Linux / macOS. Mode 1, Mode 3, and the Amazon OTA blocker are not qualified on this board and are refused before RAM recovery starts.
 
 No BROM access is required, no third-party recovery device tree is used, and **no Amazon firmware binaries are stored in this repository**.
 
@@ -65,6 +66,8 @@ Crumpet / Doebrite boards do not have a USB connector; solder a stripped USB dat
 - *(Optional, debug only)* **UART** → `TM45` (`UART-RXD`) and the marked screw pad (`UART-Ground`).
 
 ![Echo Dot 3 USB and UART solder pads](docs/DotBoard.jpeg)
+
+Pascal (Echo 3rd Gen) uses other pads: **D+** → `TM4`, **D-** → `TM5`, **GND** → `TM37`. Stay off `TM33` next to them. If USB drops out (`error -71`), add `--full-speed-usb`.
 
 Then enter Fastboot:
 

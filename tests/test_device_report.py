@@ -596,7 +596,7 @@ class DeviceReportTests(unittest.TestCase):
         lk_sha = hashlib.sha256(lk_img[0x200:0x200 + dbc.LK_DSIZE]).hexdigest()
 
         with patch.object(dbc, "LK_BODY_SHA256", lk_sha), \
-                patch.object(dbc, "_select_doebrite_dtb", return_value=inner_dtb):
+                patch.object(dbc, "_select_dtb", return_value=inner_dtb):
             wrapped, manifest = dbc.wrap_boot_image(inner_android, bytes(lk_img), "b")
 
         san, ok, mod = dr.sanitize_boot_image_bytes(wrapped, {secret_dsn})

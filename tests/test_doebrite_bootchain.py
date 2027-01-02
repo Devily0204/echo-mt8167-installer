@@ -403,14 +403,16 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
 
     def _run_mocked_install(self, *, execute: bool, inject_write_fail: bool = False,
                             inject_bcb_fail: bool = False, inject_upload_fail: bool = False,
-                            bcb_a: int = 0x7F, bcb_b: int = 0x8E):
+                            bcb_a: int = 0x7F, bcb_b: int = 0x8E,
+                            board: str = "doebrite", device: str | None = None):
         import tempfile
         from types import SimpleNamespace
 
         stock_b0 = make_stock_boot0(shared=False)
+        dsize = dbc._lk_reference(board)[0]
         lk_img = bytearray(0x180000)
-        struct.pack_into("<II8s", lk_img, 0, dbc.LK_MAGIC, dbc.LK_DSIZE, b"lk\0\0\0\0\0\0")
-        lk_img[0x200:0x200 + dbc.LK_DSIZE] = bytes((i * 13 + 7) & 0xFF for i in range(dbc.LK_DSIZE))
+        struct.pack_into("<II8s", lk_img, 0, dbc.LK_MAGIC, dsize, b"lk\0\0\0\0\0\0")
+        lk_img[0x200:0x200 + dsize] = bytes((i * 13 + 7) & 0xFF for i in range(dsize))
         lk_img = bytes(lk_img)
         idme = b"IDME-TEST-UNIT-1" + bytes(0x1000 - 16)
         orig_bcb_buf = bytearray(4096)
@@ -463,7 +465,7 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
             if parts[0] == "shell":
                 cmd = parts[-1]
                 if cmd == "getprop ro.product.device":
-                    return b"doebrite\n"
+                    return (device or board).encode() + b"\n"
                 if cmd == "getprop ro.echo.recovery":
                     return b"mini-1\n"
                 if cmd == "id -u":
@@ -524,7 +526,7 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"
             args = SimpleNamespace(
-                adb="adb", serial="0123456789ABCDEF", work=work,
+                adb="adb", serial="0123456789ABCDEF", work=work, board=board,
                 helper="/sbin/crumpet-rollback-mtd", ensure=True,
                 execute=execute, yes=execute,
                 on_before_bcb_write=lambda: state["callbacks"].append("bcb"),
@@ -532,8 +534,9 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
             )
             with patch.object(dbc, "_adb_capture", side_effect=fake_capture), \
                  patch.object(dbc.subprocess, "run", side_effect=fake_run), \
-                 patch.object(dbc, "LK_BODY_SHA256", hashlib.sha256(lk_img[0x200:0x200 + dbc.LK_DSIZE]).hexdigest()):
-                if inject_write_fail or inject_bcb_fail or inject_upload_fail:
+                 patch.object(dbc, "PASCAL_LK_BODY_SHA256" if board == "pascal" else "LK_BODY_SHA256",
+                              hashlib.sha256(lk_img[0x200:0x200 + dsize]).hexdigest()):
+                if inject_write_fail or inject_bcb_fail or inject_upload_fail or (device or board) != board:
                     with self.assertRaises((RuntimeError, ValueError)):
                         dbc.install(args)
                 else:
@@ -549,6 +552,24 @@ class DoebriteSafetyAndRollbackChecks(unittest.TestCase):
         self.assertEqual(state["brhgptpl_0"], stock_b0)
         self.assertEqual(state["bcb_a"], 0x7F)
         self.assertEqual(state["bcb_raw"], orig_bcb)
+
+    def test_pascal_install_expands_gpt_and_marks_both_slots(self):
+        state, stock_b0, _ = self._run_mocked_install(execute=True, board="pascal")
+        self.assertEqual(state["brhgptpl_0"], dbc.patch_gpt_64m(stock_b0))
+        self.assertEqual((state["bcb_a"] & 0x80, state["bcb_b"] & 0x80), (0x80, 0x80))
+        self.assertEqual(state["writes"].count("mtd0-write"), 1)
+
+    def test_pascal_partial_write_rolls_back(self):
+        state, stock_b0, orig_bcb = self._run_mocked_install(
+            execute=True, inject_write_fail=True, board="pascal")
+        self.assertEqual(state["brhgptpl_0"], stock_b0)
+        self.assertEqual(state["bcb_raw"], orig_bcb)
+
+    def test_install_refuses_another_board(self):
+        for board, device in (("pascal", "doebrite"), ("doebrite", "pascal"), ("pascal", "crumpet")):
+            with self.subTest(board=board, device=device):
+                state, _, _ = self._run_mocked_install(execute=True, board=board, device=device)
+                self.assertEqual(state["writes"], [])
 
     def test_partial_boot0_write_rolls_back_boot0_and_bcb(self):
         state, stock_b0, orig_bcb = self._run_mocked_install(execute=True, inject_write_fail=True)

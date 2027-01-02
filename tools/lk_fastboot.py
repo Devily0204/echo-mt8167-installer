@@ -34,6 +34,7 @@ EXPECTED_DOEBRITE_LK_BUILD = lk_profiles.DEFAULT_BUILD["doebrite"]
 SUPPORTED_PRODUCTS = {
     "OKAYCRUMPET": ("crumpet", lk_profiles.supported_builds("crumpet")),
     "OKAYDOEBRITE": ("doebrite", lk_profiles.supported_builds("doebrite")),
+    "OKAYPASCAL": ("pascal", lk_profiles.supported_builds("pascal")),
 }
 LOADER_ENTRY_THUMB = lk_profiles.default_profile("crumpet").symbol("loader_entry_thumb")
 
