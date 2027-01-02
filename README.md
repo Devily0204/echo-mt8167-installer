@@ -12,7 +12,7 @@
 
 A standalone, **recovery-image-free** and **OEM-binary-free** RAM recovery and cross-platform host installer for Amazon Echo MT8167 raw-NAND devices:
 
-- **Crumpet** (Echo Dot 3rd Gen Refresh — qualified Fire OS builds from 2019 factory firmware and `NS6545/2990N` to `NS65751/8888`, covering LK builds `674eac9-20190926_190455`, `8f1409d-20200425_062215`, `df24712-20210312_072713`, `8f885ae-20210414_064357`, `8680deb-20220401_063524`, `24eb7bc-20220827_065252`, `0db8914-20221005_064411`, and `6f7225e-20230407_002912`; unqualified firmware hashes/combinations are rejected fail-closed)
+- **Crumpet** (Echo Dot 3rd Gen Refresh — qualified Fire OS builds from 2019 factory firmware and `NS6545/2990N` to `NS65751/8888`, covering LK builds `6c96518-20190627_213148`, `674eac9-20190926_190455`, `8f1409d-20200425_062215`, `df24712-20210312_072713`, `8f885ae-20210414_064357`, `8680deb-20220401_063524`, `24eb7bc-20220827_065252`, `0db8914-20221005_064411`, and `6f7225e-20230407_002912`; unqualified firmware hashes/combinations are rejected fail-closed)
 - **Doebrite** (Echo Dot 3 with clock — qualified Fire OS builds `NS6561/4955N` and `NS6573/6562` to `NS65751/8888`; unqualified combinations are rejected fail-closed)
 
 No BROM access is required, no third-party recovery device tree is used, and **no Amazon firmware binaries are stored in this repository**.
