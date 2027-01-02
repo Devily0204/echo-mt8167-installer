@@ -303,5 +303,30 @@ class ProtocolChecks(unittest.TestCase):
                     lk.get_usb_backend(Path(folder) / "empty")
 
 
+class PausedReplyTests(unittest.TestCase):
+    class Device:
+        """Times out ``pauses`` times before each reply."""
+        def __init__(self, replies, pauses):
+            self.replies, self.pauses, self.left = list(replies), pauses, pauses
+
+        def write(self, _endpoint, data, timeout=None):
+            return len(data)
+
+        def read(self, _endpoint, _size, timeout=None):
+            if self.left or not self.replies:
+                self.left -= 1
+                raise lk.usb.core.USBTimeoutError("paused")
+            self.left = self.pauses
+            return self.replies.pop(0)
+
+    def test_a_paused_reply_is_read_again(self):
+        self.assertEqual(lk.response(self.Device([b"OKAYfalse"], 3))["ascii"], "OKAYfalse")
+        self.assertEqual(lk.try_getvar(self.Device([b"INFOx", b"OKAYPASCAL"], 2), "product"), "PASCAL")
+
+    def test_a_missing_reply_still_times_out(self):
+        with self.assertRaises(lk.usb.core.USBTimeoutError):
+            lk.response(self.Device([], 0), timeout_ms=20)
+
+
 if __name__ == "__main__":
     unittest.main()

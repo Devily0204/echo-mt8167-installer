@@ -102,10 +102,11 @@ def wait_for_recovery(adb, expected_serial, expected_version, timeout_seconds):
             if row.get("state") != "recovery":
                 continue
             dev_name = row.get("device")
-            if dev_name and dev_name not in ("crumpet", "doebrite"):
+            if dev_name and dev_name not in ("crumpet", "doebrite", "pascal"):
                 continue
             prod_name = row.get("product")
-            if prod_name and prod_name not in ("crumpet", "doebrite", "crumpet-recovery", "doebrite-recovery"):
+            if prod_name and prod_name not in ("crumpet", "doebrite", "pascal",
+                                               "crumpet-recovery", "doebrite-recovery", "pascal-recovery"):
                 continue
             if expected_serial and serial != expected_serial:
                 continue
@@ -183,7 +184,7 @@ def main(argv=None):
         result["bundle_sha256"] = metadata["bundle_sha256"]
         raw_product = metadata.get("target_product")
         expected_product = raw_product.strip().lower() if isinstance(raw_product, str) else ""
-        if expected_product not in ("crumpet", "doebrite"):
+        if expected_product not in ("crumpet", "doebrite", "pascal"):
             raise ValueError(f"Bundle manifest missing or unsupported target_product: {raw_product!r}")
         raw_board = metadata.get("board")
         if raw_board is not None:

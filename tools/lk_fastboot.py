@@ -34,6 +34,7 @@ EXPECTED_DOEBRITE_LK_BUILD = lk_profiles.DEFAULT_BUILD["doebrite"]
 SUPPORTED_PRODUCTS = {
     "OKAYCRUMPET": ("crumpet", lk_profiles.supported_builds("crumpet")),
     "OKAYDOEBRITE": ("doebrite", lk_profiles.supported_builds("doebrite")),
+    "OKAYPASCAL": ("pascal", lk_profiles.supported_builds("pascal")),
 }
 LOADER_ENTRY_THUMB = lk_profiles.default_profile("crumpet").symbol("loader_entry_thumb")
 
@@ -49,12 +50,22 @@ def write_exact(device, payload, label, timeout_ms=5000):
     return {"label": label, "length": len(payload), "accepted": accepted}
 
 
+def read_frame(device, deadline):
+    """One reply from Fastboot. On marginal test-pad wiring a reply can pause until it is read again."""
+    while True:
+        remaining = max(1, int((deadline - time.monotonic()) * 1000))
+        try:
+            return bytes(device.read(EP_IN, 64, timeout=min(remaining, 400)))
+        except usb.core.USBTimeoutError:
+            if time.monotonic() >= deadline:
+                raise
+
+
 def response(device, timeout_ms=2500):
     frames = []
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
-        remaining = max(1, int((deadline - time.monotonic()) * 1000))
-        frame = bytes(device.read(EP_IN, 64, timeout=remaining))
+        frame = read_frame(device, deadline)
         frames.append(frame)
         if frame.startswith((b"OKAY", b"FAIL", b"DATA", b"INFO")):
             return {"ascii": b"".join(frames).decode("ascii", "backslashreplace"),
@@ -106,8 +117,7 @@ def try_getvar(device, name, timeout_ms=1500):
     write_exact(device, f"getvar:{name}".encode("ascii"), f"getvar:{name}", timeout_ms=timeout_ms)
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
-        remaining = max(1, int((deadline - time.monotonic()) * 1000))
-        frame = bytes(device.read(EP_IN, 64, timeout=remaining))
+        frame = read_frame(device, deadline)
         text = frame.decode("ascii", "backslashreplace")
         if text.startswith("INFO"):
             continue
@@ -146,11 +156,10 @@ def getvar_all(device=None, timeout_ms=5000):
         write_exact(device, b"getvar:all", "getvar:all", timeout_ms=1500)
         deadline = time.monotonic() + timeout_ms / 1000
         for _ in range(512):
-            remaining = max(1, int((deadline - time.monotonic()) * 1000))
             if time.monotonic() >= deadline:
                 break
             try:
-                frame = bytes(device.read(EP_IN, 64, timeout=remaining))
+                frame = read_frame(device, deadline)
             except usb.core.USBTimeoutError:
                 break
             text = frame.decode("ascii", "backslashreplace")

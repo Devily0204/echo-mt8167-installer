@@ -48,8 +48,9 @@ RECOVERY_BUNDLE_CANDIDATES = ("crumpet-recovery.bin",)
 RECOVERY_BUNDLE_BY_BOARD = {
     "crumpet": RECOVERY_BUNDLE_CANDIDATES,
     "doebrite": ("doebrite-recovery.bin",),
+    "pascal": ("pascal-recovery.bin",),
 }
-SUPPORTED_BOARDS = ("crumpet", "doebrite")
+SUPPORTED_BOARDS = ("crumpet", "doebrite", "pascal")
 INITRAMFS_ASSET = "assets/recovery/crumpet-initramfs.cpio.gz"
 
 FASTBOOT_VID = 0x0BB4
@@ -475,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--usb-only", action="store_true", help="With --root-adb: enable USB Root-ADB only (disable tcp/5555)")
     parser.add_argument("--block-ota", action="store_true", help="With --bootchain-only or --root-adb: block Stock FireOS Amazon OTA updates (default)")
     parser.add_argument("--no-block-ota", action="store_true", help="With --bootchain-only or --root-adb: do not block Stock FireOS Amazon OTA updates")
+    parser.add_argument("--full-speed-usb", action="store_true", help="Run RAM recovery USB at 12 Mbit/s, for test-pad wiring that is not stable at high speed")
     parser.add_argument("--check-only", action="store_true", help="Validate tools, bundle files, and inputs offline")
     return parser
 
@@ -513,6 +515,16 @@ def detect_fastboot_target(python_path: str, args: argparse.Namespace, bundle: P
     if not lk_build:
         raise RuntimeError("Could not read the connected LK build descriptor")
     return board, lk_profiles.normalize_build(lk_build)
+
+
+def check_board_mode(board: str, args: argparse.Namespace, block_ota: bool) -> None:
+    """Refuse the modes that have not been qualified on this board."""
+    if board != "pascal" or args.backup_only or (args.bootchain_only and not block_ota):
+        return
+    raise RuntimeError(
+        "Pascal (Echo 3rd Gen) supports Mode 0 (--backup-only) and Mode 2 without the Amazon OTA blocker "
+        "(--bootchain-only --no-block-ota) only. Nothing was written."
+    )
 
 
 def detect_fastboot_board(python_path: str, args: argparse.Namespace, bundle: Path = BUNDLE) -> str:
@@ -578,6 +590,7 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
     target_lk = lk_profiles.normalize_build(lk_build) if lk_build else None
     if target_lk is not None:
         lk_profiles.get_profile(target_lk, board)
+    full_speed_usb = bool(getattr(args, "full_speed_usb", False))
     candidates = (f"{board}-recovery-ro.bin",) if readonly else RECOVERY_BUNDLE_BY_BOARD[board]
     initramfs = bundle / INITRAMFS_ASSET
     profile_path = bundle / "assets/bootchain/profile.json"
@@ -622,6 +635,7 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
                 if (
                     manifest_product == board
                     and ro_ok
+                    and bool(meta.get("full_speed_usb", False)) == full_speed_usb
                     and lk_match
                     and capture_ok
                     and payload_ok
@@ -659,7 +673,7 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
     elif subprocess.run([python_path, donor_tool, "--check", str(cache_dir), "--kernel-only"],
                         capture_output=True).returncode == 0:
         pass
-    elif recovery_ota or (board == "doebrite" and args.donor_ota):
+    elif recovery_ota or (board in ("doebrite", "pascal") and args.donor_ota):
         ota_src = (recovery_ota or args.donor_ota).resolve()
         print(f"Extracting verified Fire OS 6.5.7.4 stock kernel (zstd SquashFS) from {ota_src}...", flush=True)
         run_checked([python_path, donor_tool, "--ota", str(ota_src), "--out", str(cache_dir), "--kernel-only"],
@@ -690,6 +704,8 @@ def ensure_recovery_bundle(python_path: str, args: argparse.Namespace, board: st
     ]
     if readonly:
         build_cmd.append("--readonly")
+    if full_speed_usb:
+        build_cmd.append("--full-speed-usb")
     if target_lk is not None:
         build_cmd += ["--lk-build", target_lk]
     try:
@@ -969,6 +985,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
                     else:
                         detected_board, detected_lk_build = detect_fastboot_target(python_path, args, bundle)
                     print(f"Detected Fastboot board: {detected_board}, LK build: {detected_lk_build}.", flush=True)
+                    check_board_mode(detected_board, args, block_ota)
                     recovery_bundle = ensure_recovery_bundle(
                         python_path, args, detected_board, bundle,
                         readonly=bool(args.backup_only), lk_build=detected_lk_build,
@@ -1000,6 +1017,7 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
         if detected_board is not None and detected_board != device:
             raise RuntimeError(f"Recovery board '{device}' differs from detected Fastboot board '{detected_board}'.")
         board = device
+        check_board_mode(board, args, block_ota)
         if args.backup_only:
             assert mode0_backup_dir is not None
             ro_prop = subprocess.run(rec_cmd + ["getprop ro.echo.readonly"], capture_output=True, text=True).stdout.strip()
@@ -1245,9 +1263,10 @@ def run_wizard(args: argparse.Namespace, bundle: Path = BUNDLE) -> None:
             print("Poweroff was requested and RAM recovery disconnected USB. Disconnect power, then reconnect it without holding the Action button.", flush=True)
         elif args.bootchain_only:
             step = "Bootchain patch installation"
-            if board == "doebrite":
+            if board in ("doebrite", "pascal"):
                 cmd = [
                     python_path, str(bundle / "tools/doebrite_bootchain.py"),
+                    "--board", board,
                     "--adb", adb_path, "--serial", serial,
                     "--work", str(backup_path),
                     "--ensure", "--execute", "--yes",

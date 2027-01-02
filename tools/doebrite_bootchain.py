@@ -1,4 +1,4 @@
-"""Doebrite bootchain support."""
+"""Doebrite and Pascal bootchain support."""
 from __future__ import annotations
 
 import gzip
@@ -94,6 +94,17 @@ PRINTF = 0x41E1FE0C
 G1_SLOT = 0x41E38F00
 G2_SLOT = 0x41E38E28
 G3_SLOT = 0x41E38E24
+# Pascal's GPT, boot-slot layout and LK restore region geometry are Doebrite's.
+# Its LK is the same source commit, with printf 4 bytes lower and .data 0x60 lower.
+PASCAL_LK_DSIZE = 233436
+PASCAL_LK_BODY_SHA256 = "fbdf6fed7e9f6f5a5efcc417ba864c3d4a19e535da91aeb303b01f83407bfc0d"
+PASCAL_STAGE2_MOVED = {
+    PRINTF: 0x41E1FE08,
+    G1_SLOT: 0x41E38EA0,
+    G2_SLOT: 0x41E38DC8,
+    G3_SLOT: 0x41E38DC4,
+}
+BOARDS = ("doebrite", "pascal")
 EXPECTED_STAGE2_LITERALS = (
     STAGING, None, NAME_VA, Q,
     G2_SLOT, None, None,
@@ -279,19 +290,31 @@ def patch_gpt_64m(image: bytes) -> bytes:
     return result
 
 
-def validate_lk(lk: bytes) -> bytes:
-    _require(len(lk) >= LK_REGION_OFFSET + LK_DSIZE, "LK partition too short")
+def _require_board(board: str) -> None:
+    _require(board in BOARDS, f"Unsupported bootchain board: {board!r}")
+
+
+def _lk_reference(board: str) -> tuple[int, str]:
+    _require_board(board)
+    if board == "pascal":
+        return PASCAL_LK_DSIZE, PASCAL_LK_BODY_SHA256
+    return LK_DSIZE, LK_BODY_SHA256
+
+
+def validate_lk(lk: bytes, board: str = "doebrite") -> bytes:
+    want_dsize, want_sha256 = _lk_reference(board)
+    _require(len(lk) >= LK_REGION_OFFSET + want_dsize, "LK partition too short")
     magic, dsize = struct.unpack_from("<II", lk, 0)
     _require(magic == LK_MAGIC, f"Unexpected LK header magic {magic:#x}")
-    _require(dsize == LK_DSIZE, f"Unexpected LK body size {dsize}")
+    _require(dsize == want_dsize, f"Unexpected LK body size {dsize}")
     body = lk[LK_REGION_OFFSET:LK_REGION_OFFSET + dsize]
-    _require(_sha(body) == LK_BODY_SHA256,
-             "Connected LK does not match the qualified Doebrite LK build")
+    _require(_sha(body) == want_sha256,
+             f"Connected LK does not match the qualified {board.capitalize()} LK build")
     return body
 
 
-def lk_restore_region(lk: bytes) -> bytes:
-    validate_lk(lk)
+def lk_restore_region(lk: bytes, board: str = "doebrite") -> bytes:
+    validate_lk(lk, board)
     region = lk[LK_REGION_OFFSET:LK_REGION_OFFSET + LK_REGION_SIZE]
     _require(len(region) == LK_REGION_SIZE, "Short LK restore region")
     return region
@@ -362,9 +385,10 @@ def _build_cmdline(source_cmdline: str, initrd_addr: int, ramdisk_len: int, slot
     return cmdline
 
 
-def _select_doebrite_dtb(kernel: bytes) -> bytes:
-    _, dtb = fastboot.recovery_dtb(kernel, board="doebrite")
-    _require(len(dtb) <= 0x100000, "Doebrite DTB exceeds the LK 1 MiB backward scan window")
+def _select_dtb(kernel: bytes, board: str = "doebrite") -> bytes:
+    _require_board(board)
+    _, dtb = fastboot.recovery_dtb(kernel, board=board)
+    _require(len(dtb) <= 0x100000, f"{board.capitalize()} DTB exceeds the LK 1 MiB backward scan window")
     return dtb
 
 
@@ -384,8 +408,21 @@ def _patch_dtb(dtb: bytes, cmdline: bytes) -> bytes:
     return bytes(out)
 
 
-def _assemble_stage2(pay_len: int, klen: int, ram_len: int, stg_ramdisk: int) -> bytes:
+def _stage2_source(board: str = "doebrite") -> str:
+    """Stage-2 source with the LK addresses of ``board``."""
+    _require_board(board)
     source = STAGE2_SOURCE.read_text(encoding="utf-8")
+    if board == "pascal":
+        for old, new in PASCAL_STAGE2_MOVED.items():
+            literal = f"0x{old:08X}"
+            _require(source.count(literal) >= 1, f"Stage-2 source must contain {literal}")
+            source = source.replace(literal, f"0x{new:08X}")
+    return source
+
+
+def _assemble_stage2(pay_len: int, klen: int, ram_len: int, stg_ramdisk: int,
+                     board: str = "doebrite") -> bytes:
+    source = _stage2_source(board)
     values = {
         "__PAY_LEN__": f"{pay_len:#x}",
         "__KLEN__": f"{klen:#x}",
@@ -414,13 +451,13 @@ def _assemble_hook() -> bytes:
     return bytes(encoded)
 
 
-def wrap_boot_image(boot_img: bytes, lk_bytes: bytes, slot: str):
+def wrap_boot_image(boot_img: bytes, lk_bytes: bytes, slot: str, board: str = "doebrite"):
     _require(slot in ("a", "b"), f"Invalid slot: {slot!r}")
-    lk_region = lk_restore_region(lk_bytes)
+    lk_region = lk_restore_region(lk_bytes, board)
     parts = parse_boot_image(boot_img)
     kernel = parts["kernel"]
     ramdisk = parts["ramdisk"]
-    dtb = _select_doebrite_dtb(kernel)
+    dtb = _select_dtb(kernel, board)
 
     kernel_dtb_offset = (len(kernel) + 7) & ~7
     klen_guess = kernel_dtb_offset + len(dtb)
@@ -456,7 +493,7 @@ def wrap_boot_image(boot_img: bytes, lk_bytes: bytes, slot: str):
     _require(payload[ram_off:ram_off + len(ramdisk)] == ramdisk,
              "Ramdisk not placed at align4k(klen)")
 
-    stage2 = _assemble_stage2(payload_len, klen, len(ramdisk), stg_ramdisk)
+    stage2 = _assemble_stage2(payload_len, klen, len(ramdisk), stg_ramdisk, board)
     hook = _assemble_hook()
     _require(HOOK_OFFSET + len(hook) <= LK_IMAGE_OFFSET + LK_REGION_SIZE,
              "Hook lies outside LK restore region")
@@ -492,6 +529,7 @@ def wrap_boot_image(boot_img: bytes, lk_bytes: bytes, slot: str):
     _require(all(geometry), "H1 geometry constants changed")
 
     manifest = {
+        "board": board,
         "slot": slot,
         "image_bytes": len(image),
         "image_sha256": _sha(image),
@@ -544,7 +582,7 @@ def ensure_bcb_success(shell, helper: str, misc_device: str, on_before_write=Non
             shell(f"{helper} bcb-success {misc_device} {slot}")
         slot_a, slot_b = parse_bcb_status(shell(f"{helper} bcb-status {misc_device}"))
         if not (slot_a & BCB_MASK_SUCCESS and slot_b & BCB_MASK_SUCCESS):
-            raise RuntimeError("Could not mark both Doebrite BCB slots Successful=1")
+            raise RuntimeError("Could not mark both BCB slots Successful=1")
     return slot_a, slot_b
 
 
@@ -573,6 +611,9 @@ def install(args) -> None:
     from backup_device import partitions
     from install_bootchain import apply_regions
 
+    board = getattr(args, "board", None) or "doebrite"
+    _require_board(board)
+
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     log = work / "events.jsonl"
@@ -594,10 +635,10 @@ def install(args) -> None:
         return _adb_capture(adb, "shell", "-T", command).decode().strip()
 
     if (_adb_capture(adb, "get-state").strip() != b"recovery"
-            or shell("getprop ro.product.device") != "doebrite"
+            or shell("getprop ro.product.device") != board
             or not shell("getprop ro.echo.recovery")
             or shell("id -u") != "0"):
-        raise ValueError("Rooted Doebrite RAM recovery is required; keep the device powered")
+        raise ValueError(f"Rooted {board.capitalize()} RAM recovery is required; keep the device powered")
     shell(f"test -x {shlex.quote(helper)}")
     shell(f"mkdir -p {remote_dir} && chmod 0700 {remote_dir}")
     try:
@@ -618,11 +659,11 @@ def install(args) -> None:
             raise ValueError("Short brhgptpl_0 backup")
         validate_boot0(original)
         lk_bytes = _adb_capture(adb, "exec-out", "cat " + lk_dev)
-        validate_lk(lk_bytes)
+        validate_lk(lk_bytes, board)
         (work / "original-brhgptpl_0.bin").write_bytes(original)
         (work / "original-lk_a.bin").write_bytes(lk_bytes)
         event("backup-verified", idme_sha256=idme_sha, boot0_sha256=_sha(original),
-              lk_sha256=_sha(lk_bytes), lk_region_sha256=_sha(lk_restore_region(lk_bytes)))
+              lk_sha256=_sha(lk_bytes), lk_region_sha256=_sha(lk_restore_region(lk_bytes, board)))
 
         slot_a, slot_b = parse_bcb_status(shell(f"{helper} bcb-status {misc_dev}"))
         bcb_needs_repair = not (slot_a & BCB_MASK_SUCCESS and slot_b & BCB_MASK_SUCCESS)
@@ -634,7 +675,7 @@ def install(args) -> None:
         execute = bool(getattr(args, "execute", False))
 
         def bind_device(expect_original_boot0: bool) -> None:
-            if shell("getprop ro.product.device") != "doebrite":
+            if shell("getprop ro.product.device") != board:
                 raise ValueError("Physical device changed; refusing write/rollback")
             if _sha(_adb_capture(adb, "exec-out", "cat " + idme_dev)) != idme_sha:
                 raise ValueError("Device identity (idme_nand) changed; refusing write/rollback")
@@ -645,9 +686,9 @@ def install(args) -> None:
 
         if already_64m and not bcb_needs_repair:
             report = dict(
-                board="doebrite", idme_sha256=idme_sha, bootchain_state="already-installed",
+                board=board, idme_sha256=idme_sha, bootchain_state="already-installed",
                 bootchain_sha256=_sha(original), lk_sha256=_sha(lk_bytes),
-                lk_region_sha256=_sha(lk_restore_region(lk_bytes)),
+                lk_region_sha256=_sha(lk_restore_region(lk_bytes, board)),
                 bcb=dict(slot_a=f"{slot_a:02x}", slot_b=f"{slot_b:02x}", repaired=False),
                 shared_gpt_normalized=False, writes=0, regions=[],
             )
@@ -666,10 +707,10 @@ def install(args) -> None:
               gpt64=is_gpt_64m(patched), bcb_needs_repair=bcb_needs_repair,
               shared_gpt=shared_gpt, path=str(work / "install-plan.json"))
         report = dict(
-            board="doebrite", idme_sha256=idme_sha,
+            board=board, idme_sha256=idme_sha,
             bootchain_state=("already-installed" if already_64m else ("shared-gpt" if shared_gpt else "stock")),
             old_sha256=_sha(original), new_sha256=_sha(patched),
-            lk_sha256=_sha(lk_bytes), lk_region_sha256=_sha(lk_restore_region(lk_bytes)),
+            lk_sha256=_sha(lk_bytes), lk_region_sha256=_sha(lk_restore_region(lk_bytes, board)),
             bcb=dict(slot_a=f"{slot_a:02x}", slot_b=f"{slot_b:02x}", needs_repair=bcb_needs_repair),
             shared_gpt_normalized=shared_gpt,
             regions=planned_regions,
@@ -869,6 +910,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial", default="0123456789ABCDEF")
+    parser.add_argument("--board", choices=BOARDS, default="doebrite")
     parser.add_argument("--work", required=True, type=Path, help="new private backup/output directory")
     parser.add_argument("--helper", help="device path of crumpet-rollback-mtd (default /sbin/crumpet-rollback-mtd)")
     parser.add_argument("--ensure", action="store_true", help="accept an already configured device")
@@ -880,7 +922,7 @@ def main(argv=None) -> int:
     try:
         install(args)
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
-        parser.exit(1, f"Doebrite bootchain failed: {error}\n")
+        parser.exit(1, f"{args.board.capitalize()} bootchain failed: {error}\n")
     return 0
 
 

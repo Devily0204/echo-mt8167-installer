@@ -337,6 +337,36 @@ _LK_20190627_OVERRIDES = {
 }
 
 
+# 6f7225e-20230407_015438: 2023-04-07 Pascal LK, same source commit as the
+# Crumpet/Doebrite one. 4 bytes fewer in the core boot function and shorter
+# strings; shares the _SHARED .bss layout.
+_PASCAL_OVERRIDES = {
+    "patch_secondary_call": 0x41E1C374,
+    "patch_dtb_call": 0x41E1C3CE,
+    "patch_slot_guard": 0x41E1C5C0,
+    "patch_kernel_call": 0x41E1D274,
+    "patch_boot_linux_call": 0x41E1D4F2,
+    "patch_loader_entry": 0x41E1D580,
+    "loader_entry_thumb": 0x41E1D581,
+    "loader_resume_thumb": 0x41E1D691,
+    "patch_initializer_call": 0x41E1D696,
+    "after_initializer_thumb": 0x41E1D773,
+    "patch_init_branch": 0x41E1D830,
+    "fastboot_cmd_handler": 0x41E1E150,
+    "memcpy_even": 0x41E20854,
+    "fdt_path_offset_thumb": 0x41E21213,
+    "fdt_setprop_thumb": 0x41E215A5,
+    "get_devinfo_thumb": 0x41E23639,
+    "str_reg": 0x41E300B2,
+    "str_memory": 0x41E30197,
+    "str_slot_a": 0x41E32ADD,
+    "str_boot_a": 0x41E32AE9,
+    "str_chosen": 0x41E33C30,
+    "str_bootargs": 0x41E34197,
+    "data_base": 0x41E38C38,
+}
+
+
 class LKProfile:
     __slots__ = ("board", "build", "description", "body_size", "body_sha256", "symbols")
 
@@ -374,6 +404,7 @@ CRUMPET_BUILDS = (
     "6c96518-20190627_213148",
 )
 DOEBRITE_BUILDS = ("6f7225e-20230406_233331",)
+PASCAL_BUILDS = ("6f7225e-20230407_015438",)
 
 PROFILES = {
     "6f7225e-20230407_002912": _profile(
@@ -413,14 +444,20 @@ PROFILES = {
     "6f7225e-20230406_233331": _profile(
         "doebrite", "6f7225e-20230406_233331", "Doebrite 2023-04-06",
         233532, "0a78a3b4cdf525bdd7cf9b3cd0bb73a9a594d32ce89e8938702969c43e04142c"),
+    "6f7225e-20230407_015438": _profile(
+        "pascal", "6f7225e-20230407_015438", "Pascal 2023-04-07",
+        233436, "fbdf6fed7e9f6f5a5efcc417ba864c3d4a19e535da91aeb303b01f83407bfc0d",
+        _PASCAL_OVERRIDES),
 }
 BOARD_PROFILES = {
     "crumpet": tuple(PROFILES[b] for b in CRUMPET_BUILDS),
     "doebrite": tuple(PROFILES[b] for b in DOEBRITE_BUILDS),
+    "pascal": tuple(PROFILES[b] for b in PASCAL_BUILDS),
 }
 DEFAULT_BUILD = {
     "crumpet": CRUMPET_BUILDS[0],
     "doebrite": DOEBRITE_BUILDS[0],
+    "pascal": PASCAL_BUILDS[0],
 }
 
 
